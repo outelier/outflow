@@ -1032,8 +1032,11 @@ func TestGitInvokedInstalledWrapperEmptyPreCommitSucceedsSilently(t *testing.T) 
 	}
 	hookPath := filepath.Join(dir, "fixture-hooks", "pre-commit")
 	info, err := os.Stat(hookPath)
-	if err != nil || info.Mode().Perm()&0o111 == 0 {
-		t.Fatalf("installed hook %s is not executable: %v", hookPath, err)
+	if err != nil {
+		t.Fatalf("stat installed hook %s: %v", hookPath, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("installed hook %s is not executable", hookPath)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("changed\n"), 0o600); err != nil {
 		t.Fatal(err)
