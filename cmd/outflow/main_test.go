@@ -1204,8 +1204,8 @@ func TestWindowsInstalledHookPathWithSpaces(t *testing.T) {
 		if exitCode != 1 {
 			t.Fatalf("git commit exit = %d, want 1 for a failing commit-msg hook (stderr %q)", exitCode, commitErr.String())
 		}
-		if !bytes.Contains(commitOut.Bytes(), nativeStdout) {
-			t.Fatalf("git commit stdout = %q, want forwarded child stdout %q", commitOut.Bytes(), nativeStdout)
+		if !bytes.Contains(commitErr.Bytes(), nativeStdout) {
+			t.Fatalf("git commit stderr = %q, want redirected child stdout %q", commitErr.Bytes(), nativeStdout)
 		}
 		if !bytes.Contains(commitErr.Bytes(), nativeStderr) {
 			t.Fatalf("git commit stderr = %q, want forwarded child stderr %q", commitErr.Bytes(), nativeStderr)

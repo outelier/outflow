@@ -627,7 +627,7 @@ func TestBuildPlanRequiresExistingCwd(t *testing.T) {
 	}
 
 	outsidePlain := config.RunOnStagedTask{Name: "outside-plain", Include: []string{"**/*.go"}, Cwd: "dir", Commands: [][]string{{"tool"}}}
-	plan = testPlan(t, root, []string{"top.go"}, nil, "linux", outsidePlain)
+	plan = testPlan(t, root, []string{"top.go"}, nil, runtime.GOOS, outsidePlain)
 	if _, exists := plan.Tasks[0].Matched["top.go"]; !exists {
 		t.Fatalf("plain task matched = %q", keys(plan.Tasks[0].Matched))
 	}
