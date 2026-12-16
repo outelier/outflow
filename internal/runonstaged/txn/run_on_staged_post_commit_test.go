@@ -116,7 +116,7 @@ func buildPostCommitFixture(t *testing.T, root string, repo gitx.Repository) pos
 	commit := strings.TrimSpace(string(runGit(t, repo, "commit-tree", "-p", parent, "-m", "path-limited", tree)))
 	runGit(t, repo, "update-ref", "refs/heads/"+branch, commit, parent)
 
-	runRoot, err := gitPath(ctx, repo, "outgit/run-on-staged")
+	runRoot, err := gitPath(ctx, repo, ".outflow/run-on-staged")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,8 +159,7 @@ func buildPostCommitFixture(t *testing.T, root string, repo gitx.Repository) pos
 			OIDs:       map[string]string{postCommitPath: formatted},
 			IndexModes: map[string]string{postCommitPath: "100644"},
 		},
-		Files:   []string{postCommitPath},
-		Patches: []PatchRecord{},
+		Files: []string{postCommitPath},
 	}
 	intended := cloneCheckpoint(*journal.Verified)
 	journal.Intended = &intended

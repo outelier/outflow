@@ -13,8 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	coreconfig "github.com/outelier/core/config"
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/config"
 )
 
 func effectiveRoot(t *testing.T, root string) string {
@@ -37,6 +38,10 @@ func testPlan(t *testing.T, root string, files []string, scopes []string, goos s
 
 func repositoryAt(root string) gitx.Repository {
 	return gitx.Repository{Root: root}
+}
+
+func testEnv(values map[string]string) coreconfig.Env {
+	return coreconfig.NewEnv(values)
 }
 
 func TestScopeFiltersBeforeIncludeAndExclude(t *testing.T) {
@@ -96,6 +101,23 @@ func TestBuildPlanRejectsMatchAndCwdErrors(t *testing.T) {
 		if err == nil {
 			t.Fatalf("task %q was accepted", task.Name)
 		}
+	}
+}
+
+func TestBuildPlanRejectsInvalidTaskEnv(t *testing.T) {
+	root := t.TempDir()
+	task := config.RunOnStagedTask{
+		Name:     "bad-env",
+		Include:  []string{"**/*"},
+		Commands: [][]string{{"tool"}},
+		Env:      testEnv(map[string]string{"GIT_INDEX_FILE": "123456789"}),
+	}
+	_, err := BuildPlan(context.Background(), repositoryAt(root), config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{task}}}, []string{"a.go"}, nil, false, "linux")
+	if !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("invalid env error = %v, want ErrInvalidPlan", err)
+	}
+	if strings.Contains(err.Error(), "123456789") {
+		t.Fatalf("planner error leaked environment value: %v", err)
 	}
 }
 
@@ -193,6 +215,9 @@ func TestExcludeWinsAndCwdRendersRelativeFiles(t *testing.T) {
 
 func TestBuildPlanResolvesCwdFromGitRootNotNestedCwd(t *testing.T) {
 	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	task := config.RunOnStagedTask{Name: "web", Include: []string{"**/*.ts"}, Cwd: "web", Commands: [][]string{{"tool", "{files}"}}}
 	plan := testPlan(t, root, []string{"web/a.ts"}, nil, runtime.GOOS, task)
 	want := filepath.ToSlash(filepath.Join(effectiveRoot(t, root), "web"))
@@ -207,17 +232,17 @@ func TestBuildPlanResolvesCwdFromGitRootNotNestedCwd(t *testing.T) {
 }
 
 func TestTaskEnvAndCwdPlan(t *testing.T) {
-	t.Setenv("OUTGIT_INHERITED_FIXTURE", "keep inherited")
+	t.Setenv("OUTFLOW_INHERITED_FIXTURE", "keep inherited")
 	root := t.TempDir()
 	task := config.RunOnStagedTask{
 		Name:     "secret",
 		Include:  []string{"**/*.go"},
-		Env:      map[string]string{"OUTGIT_SECRET": "s3cr3t", "ZED": "1", "ALPHA": "a"},
+		Env:      testEnv(map[string]string{"OUTFLOW_SECRET": "s3cr3t", "ZED": "1", "ALPHA": "a"}),
 		Commands: [][]string{{"tool", "{files}"}},
 	}
 	plan := testPlan(t, root, []string{"a.go"}, nil, "linux", task)
 	env := plan.Tasks[0].Env
-	want := []string{"ALPHA=a", "OUTGIT_SECRET=s3cr3t", "ZED=1"}
+	want := []string{"ALPHA=a", "OUTFLOW_SECRET=s3cr3t", "ZED=1"}
 	if !reflect.DeepEqual(env, want) {
 		t.Fatalf("planned %d environment entries, want only the %d task overrides", len(env), len(want))
 	}
@@ -225,7 +250,7 @@ func TestTaskEnvAndCwdPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(encoded), "s3cr3t") || strings.Contains(string(encoded), "OUTGIT_SECRET") {
+	if strings.Contains(string(encoded), "s3cr3t") || strings.Contains(string(encoded), "OUTFLOW_SECRET") {
 		t.Fatalf("view leaked environment: %s", encoded)
 	}
 	encodedPlan, err := json.Marshal(plan)
@@ -275,6 +300,64 @@ func TestFilesPlaceholderIsWholeElementOnly(t *testing.T) {
 	want := [][]string{{"tool"}, {"tool", "a.go", "b.go"}}
 	if !reflect.DeepEqual(plan.Tasks[0].Commands, want) {
 		t.Fatalf("commands = %q, want %q", plan.Tasks[0].Commands, want)
+	}
+}
+
+func TestPlanPreservesCommandAndBatchOrder(t *testing.T) {
+	root := t.TempDir()
+	files := make([]string, 0, 3000)
+	for i := 0; i < 3000; i++ {
+		files = append(files, fmt.Sprintf("pkg/%04d/%s.go", i, strings.Repeat("n", 24)))
+	}
+	task := config.RunOnStagedTask{
+		Name:    "ordered",
+		Include: []string{"**/*.go"},
+		Commands: [][]string{
+			{"first", "fixed"},
+			{"batch", "{files}"},
+			{"tail", "{files}", "--end"},
+		},
+	}
+	plan, err := BuildPlan(context.Background(), repositoryAt(root), config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{task}}}, files, nil, false, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := plan.Tasks[0].Commands
+	if len(commands) < 5 {
+		t.Fatalf("commands = %d, want leading command, multiple batches, and trailing commands", len(commands))
+	}
+	if !reflect.DeepEqual(commands[0], []string{"first", "fixed"}) {
+		t.Fatalf("first command = %q", commands[0])
+	}
+	var batchArgs, tailArgs []string
+	batchCount, tailCount := 0, 0
+	seenTail := false
+	for _, command := range commands[1:] {
+		switch {
+		case len(command) >= 2 && command[0] == "batch":
+			if seenTail {
+				t.Fatalf("batch command appeared after the trailing command: %q", command)
+			}
+			batchCount++
+			batchArgs = append(batchArgs, command[1:]...)
+		case len(command) >= 2 && command[0] == "tail" && command[len(command)-1] == "--end":
+			seenTail = true
+			tailCount++
+			tailArgs = append(tailArgs, command[1:len(command)-1]...)
+		default:
+			t.Fatalf("unexpected expanded command with %d arguments starting %q", len(command), command[0])
+		}
+	}
+	if batchCount < 2 || tailCount < 2 {
+		t.Fatalf("batch counts = %d/%d, want multiple batches for each {files} command", batchCount, tailCount)
+	}
+	wantFiles := append([]string{}, files...)
+	sort.Strings(wantFiles)
+	if !reflect.DeepEqual(batchArgs, wantFiles) {
+		t.Fatalf("batch arguments do not preserve the sorted matched file order")
+	}
+	if !reflect.DeepEqual(tailArgs, wantFiles) {
+		t.Fatalf("trailing batch arguments do not preserve the sorted matched file order")
 	}
 }
 
@@ -328,6 +411,9 @@ func TestInTreeSymlinkCwdUsesPhysicalDirectory(t *testing.T) {
 
 func TestTaskWithoutFilesSkipsCwdRelativization(t *testing.T) {
 	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	task := config.RunOnStagedTask{Name: "whole", Include: []string{"**/*.go"}, Cwd: "dir", Commands: [][]string{{"tool", "--check"}}}
 	plan := testPlan(t, root, []string{"top.go"}, nil, "linux", task)
 	if _, exists := plan.Tasks[0].Matched["top.go"]; !exists {
@@ -346,13 +432,13 @@ func TestResolveTaskCwdRejectsUnsafeInputs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, cwd := range []string{"../x", "/abs", `a\b`, "a:b", "file"} {
-		if _, err := resolveTaskCwd(root, cwd, "linux"); err == nil {
-			t.Fatalf("cwd %q was accepted", cwd)
+	for _, cwd := range []string{"../x", "/abs", `a\b`, "a:b", "file", "file/sub"} {
+		if _, err := resolveTaskCwd(root, cwd, "linux"); !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("cwd %q error = %v, want ErrInvalidPlan", cwd, err)
 		}
 	}
-	if missing, err := resolveTaskCwd(effectiveRoot(t, root), "missing", runtime.GOOS); err != nil || missing != filepath.ToSlash(filepath.Join(effectiveRoot(t, root), "missing")) {
-		t.Fatalf("missing cwd = %q, %v", missing, err)
+	if missing, err := resolveTaskCwd(effectiveRoot(t, root), "missing", runtime.GOOS); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("missing cwd = %q, %v, want ErrInvalidPlan", missing, err)
 	}
 	missingRoot := config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{{
 		Name:     "x",
@@ -384,6 +470,27 @@ func TestResolveTaskCwdReportsOperationalFailures(t *testing.T) {
 	}
 	if _, err := resolveTaskCwd(fileRoot, "child", "linux"); err == nil {
 		t.Fatal("non-directory root was accepted")
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	saved := statPath
+	t.Cleanup(func() { statPath = saved })
+	statPath = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
+	if physical, err := resolveTaskCwd(effectiveRoot(t, root), "missing", "linux"); !errors.Is(err, os.ErrPermission) || errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("stat permission error = %q, %v, want operational permission error", physical, err)
+	}
+	info, err := os.Stat(filepath.Join(root, "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statPath = func(string) (os.FileInfo, error) { return info, nil }
+	if physical, err := resolveTaskCwd(effectiveRoot(t, root), "dir", "linux"); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("non-directory physical cwd = %q, %v, want ErrInvalidPlan", physical, err)
 	}
 }
 
@@ -486,6 +593,92 @@ func TestBatchPlatformBudgetsAndLimits(t *testing.T) {
 	}
 	if err := checkArgvLimit([]string{strings.Repeat("a", linuxArgumentString)}, "linux"); !errors.Is(err, ErrInvalidPlan) {
 		t.Fatalf("linux argv limit = %v", err)
+	}
+}
+
+func TestBuildPlanRequiresExistingCwd(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, task := range []config.RunOnStagedTask{
+		{Name: "without-files", Include: []string{"a.txt"}, Cwd: "missing", Commands: [][]string{{"tool"}}},
+		{Name: "with-files", Include: []string{"a.txt"}, Cwd: "missing", Commands: [][]string{{"tool", "{files}"}}},
+	} {
+		_, err := BuildPlan(ctx, repositoryAt(root), config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{task}}}, []string{"a.txt"}, nil, false, "linux")
+		if !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("task %q error = %v, want ErrInvalidPlan", task.Name, err)
+		}
+	}
+
+	unmatched := config.RunOnStagedTask{Name: "unmatched", Include: []string{"**/*.md"}, Cwd: "missing", Commands: [][]string{{"tool"}}}
+	plan, err := BuildPlan(ctx, repositoryAt(root), config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{unmatched}}}, []string{"a.txt"}, nil, false, "linux")
+	if err != nil {
+		t.Fatalf("unmatched missing cwd error = %v", err)
+	}
+	if len(plan.Tasks) != 0 || !reflect.DeepEqual(plan.Skipped, []Skipped{{Name: "unmatched", Reason: "no-files"}}) {
+		t.Fatalf("unmatched missing cwd plan = %#v", plan)
+	}
+
+	outsideFiles := config.RunOnStagedTask{Name: "outside-files", Include: []string{"**/*.go"}, Cwd: "dir", Commands: [][]string{{"tool", "{files}"}}}
+	if _, err := BuildPlan(ctx, repositoryAt(root), config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{outsideFiles}}}, []string{"top.go"}, nil, false, "linux"); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("{files} outside cwd error = %v, want ErrInvalidPlan", err)
+	}
+
+	outsidePlain := config.RunOnStagedTask{Name: "outside-plain", Include: []string{"**/*.go"}, Cwd: "dir", Commands: [][]string{{"tool"}}}
+	plan = testPlan(t, root, []string{"top.go"}, nil, "linux", outsidePlain)
+	if _, exists := plan.Tasks[0].Matched["top.go"]; !exists {
+		t.Fatalf("plain task matched = %q", keys(plan.Tasks[0].Matched))
+	}
+	if want := filepath.ToSlash(filepath.Join(effectiveRoot(t, root), "dir")); plan.Tasks[0].Cwd != want {
+		t.Fatalf("plain task cwd = %q, want %q", plan.Tasks[0].Cwd, want)
+	}
+
+	validated := config.Config{Version: 1, RunOnStaged: config.RunOnStaged{Concurrency: 1, Tasks: []config.RunOnStagedTask{{
+		Name: "config", Include: []string{"a.txt"}, Cwd: "missing", Commands: [][]string{{"tool"}},
+	}}}}
+	if err := validated.Validate(root); err != nil {
+		t.Fatalf("configuration validation rejected missing in-tree cwd: %v", err)
+	}
+}
+
+func TestBuildPlanRejectsNonDirectoryCwdPrefixAsInvalidPlan(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, cwd := range []string{"file", "file/sub", "file/sub/deeper"} {
+		task := config.RunOnStagedTask{Name: "non-dir", Include: []string{"*.go"}, Cwd: cwd, Commands: [][]string{{"tool"}}}
+		_, err := BuildPlan(context.Background(), repositoryAt(root), config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{task}}}, []string{"a.go"}, nil, false, "linux")
+		if !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("cwd %q error = %v, want ErrInvalidPlan", cwd, err)
+		}
+	}
+}
+
+func TestBuildPlanRejectsUnsafeSymlinkCwdAsInvalidPlan(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	relativeTarget := filepath.Join("..", filepath.Base(outside))
+	if err := os.Symlink(relativeTarget, filepath.Join(root, "relative-escape")); err != nil {
+		t.Skipf("relative symlinks are unavailable: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "absolute-in")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	for _, cwd := range []string{"escape", "relative-escape", "escape/missing", "absolute-in"} {
+		task := config.RunOnStagedTask{Name: "unsafe", Include: []string{"*.go"}, Cwd: cwd, Commands: [][]string{{"tool"}}}
+		_, err := BuildPlan(context.Background(), repositoryAt(root), config.Config{RunOnStaged: config.RunOnStaged{Tasks: []config.RunOnStagedTask{task}}}, []string{"a.go"}, nil, false, "linux")
+		if !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("cwd %q error = %v, want ErrInvalidPlan", cwd, err)
+		}
 	}
 }
 

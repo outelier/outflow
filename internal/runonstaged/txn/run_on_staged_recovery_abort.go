@@ -9,7 +9,7 @@ import (
 )
 
 // recoverAbortedCommit restores only the worktree. Git discards its temporary
-// index on abort, so there is no destination for Outgit to open or guess.
+// index on abort, so there is no destination for Outflow to open or guess.
 func (t *Transaction) recoverAbortedCommit(ctx context.Context, journal Journal, dryRun bool) error {
 	t.Original = journal.Original
 	t.IndexPath = journal.Original.IndexPath
@@ -81,7 +81,7 @@ func (t *Transaction) verifyAbortedWorktree(ctx context.Context) error {
 			return err
 		}
 		if !matchesWorktreeCheckpoint(observed, t.Original, path) && !matchesWorktreeCheckpoint(observed, t.Verified, path) {
-			return recoveryf("matched worktree path %q is neither the original nor the verified Outgit result; no files were restored", path)
+			return recoveryf("matched worktree path %q is neither the original nor the verified Outflow result; no files were restored", path)
 		}
 	}
 	return nil

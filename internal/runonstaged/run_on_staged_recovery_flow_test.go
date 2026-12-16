@@ -10,15 +10,15 @@ import (
 	"testing"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 const (
-	recoveryHelperEnv = "OUTGIT_RUN_ON_STAGED_RECOVERY_HELPER"
-	recoveryModeEnv   = "OUTGIT_RUN_ON_STAGED_RECOVERY_MODE"
-	recoveryGitDirEnv = "OUTGIT_RUN_ON_STAGED_RECOVERY_GIT_DIR"
-	recoveryRootEnv   = "OUTGIT_RUN_ON_STAGED_RECOVERY_ROOT"
+	recoveryHelperEnv = "OUTFLOW_RUN_ON_STAGED_RECOVERY_HELPER"
+	recoveryModeEnv   = "OUTFLOW_RUN_ON_STAGED_RECOVERY_MODE"
+	recoveryGitDirEnv = "OUTFLOW_RUN_ON_STAGED_RECOVERY_GIT_DIR"
+	recoveryRootEnv   = "OUTFLOW_RUN_ON_STAGED_RECOVERY_ROOT"
 )
 
 // TestRecoveryFlowHelperProcess is a re-executed child used as a task. It is an
@@ -91,7 +91,7 @@ func formatFiles(files []string) {
 // raw evidence it must prove available is gone.
 func stripPrivateObjects() {
 	gitDir := os.Getenv(recoveryGitDirEnv)
-	matches, _ := filepath.Glob(filepath.Join(gitDir, "outgit", "run-on-staged", "txn", "*", "reconcile", "objects"))
+	matches, _ := filepath.Glob(filepath.Join(gitDir, ".outflow", "run-on-staged", "txn", "*", "reconcile", "objects"))
 	for _, match := range matches {
 		_ = os.RemoveAll(match)
 	}
@@ -99,7 +99,7 @@ func stripPrivateObjects() {
 
 func lockTransactionBase() {
 	gitDir := os.Getenv(recoveryGitDirEnv)
-	matches, _ := filepath.Glob(filepath.Join(gitDir, "outgit", "run-on-staged", "txn", "*", "reconcile", "base"))
+	matches, _ := filepath.Glob(filepath.Join(gitDir, ".outflow", "run-on-staged", "txn", "*", "reconcile", "base"))
 	for _, match := range matches {
 		chmodPath(match, 0o555)
 	}
@@ -120,12 +120,12 @@ func recoveryConfig(repo gitx.Repository, mode string, include []string) config.
 			Tasks: []config.RunOnStagedTask{{
 				Name:    "recovery",
 				Include: include,
-				Env: map[string]string{
+				Env: testEnv(map[string]string{
 					recoveryHelperEnv: "1",
 					recoveryModeEnv:   mode,
 					recoveryGitDirEnv: repo.GitDir,
 					recoveryRootEnv:   repo.Root,
-				},
+				}),
 				Commands: [][]string{{os.Args[0], "-test.run=TestRecoveryFlowHelperProcess", "--", "{files}"}},
 			}},
 		},
@@ -165,7 +165,7 @@ func TestRunRollbackRefusalRetainsRecoveryData(t *testing.T) {
 	if got := readStagedFile(t, root, "a.txt"); got != "corrupt output\n" {
 		t.Fatalf("worktree = %q, want the unrolled task output", got)
 	}
-	if _, err := os.Lstat(gitPathOf(t, repo, "outgit/run-on-staged/journal.json")); err != nil {
+	if _, err := os.Lstat(gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")); err != nil {
 		t.Fatalf("journal was removed: %v", err)
 	}
 	if entries := transactionEntries(t, repo); len(entries) != 1 {
@@ -195,7 +195,7 @@ func TestRunRestoreConflictCleanupRefusal(t *testing.T) {
 		t.Fatalf("index changed before restage: %q -> %q", before, got)
 	}
 	mustNotExist(t, filepath.Join(root, "a.txt"))
-	if _, err := os.Lstat(gitPathOf(t, repo, "outgit/run-on-staged/journal.json")); err != nil {
+	if _, err := os.Lstat(gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")); err != nil {
 		t.Fatalf("journal was removed: %v", err)
 	}
 	if entries := transactionEntries(t, repo); len(entries) != 1 {
@@ -229,7 +229,7 @@ func TestRunRestoreUnstagedFailureRetainsRecoveryData(t *testing.T) {
 	if len(summary.Restaged) != 0 {
 		t.Fatalf("Restaged = %q, want the pre-restore summary", summary.Restaged)
 	}
-	if _, err := os.Lstat(gitPathOf(t, repo, "outgit/run-on-staged/journal.json")); err != nil {
+	if _, err := os.Lstat(gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")); err != nil {
 		t.Fatalf("journal was removed: %v", err)
 	}
 	if entries := transactionEntries(t, repo); len(entries) != 1 {
@@ -266,7 +266,7 @@ func TestRunCommitCleanupFailureRetainsRecoveryData(t *testing.T) {
 	if got := readStagedFile(t, root, "a.txt"); got != "formatted alpha\nbeta\ngamma\nunstaged\n" {
 		t.Fatalf("worktree = %q, want the restored unstaged suffix", got)
 	}
-	if _, err := os.Lstat(gitPathOf(t, repo, "outgit/run-on-staged/journal.json")); err != nil {
+	if _, err := os.Lstat(gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")); err != nil {
 		t.Fatalf("journal was removed: %v", err)
 	}
 	if entries := transactionEntries(t, repo); len(entries) != 1 {
@@ -276,7 +276,7 @@ func TestRunCommitCleanupFailureRetainsRecoveryData(t *testing.T) {
 
 func unlockTransactionBase(t *testing.T, repo gitx.Repository) {
 	t.Helper()
-	matches, _ := filepath.Glob(filepath.Join(gitPathOf(t, repo, "outgit/run-on-staged/txn"), "*", "reconcile", "base"))
+	matches, _ := filepath.Glob(filepath.Join(gitPathOf(t, repo, ".outflow/run-on-staged/txn"), "*", "reconcile", "base"))
 	for _, match := range matches {
 		chmodPath(match, 0o755)
 	}

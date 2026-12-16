@@ -13,9 +13,8 @@ import (
 
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/core/lockx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/hooks"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/hooks"
 )
 
 type App struct {
@@ -44,11 +43,11 @@ func newApp(version string) *App {
 	}
 }
 
-func (a *App) Name() string { return "outgit" }
+func (a *App) Name() string { return "outflow" }
 
 func (a *App) Version() string { return a.version }
 
-func (a *App) ConfigStem() string { return "outgit" }
+func (a *App) ConfigStem() string { return "outflow" }
 
 func (a *App) StarterConfig() []byte { return config.Starter() }
 
@@ -88,6 +87,8 @@ func (a *App) Doctor(ctx context.Context, inv cli.Invocation) (cli.Report, error
 		case os.IsNotExist(statErr):
 			// A missing hooks directory is valid before hook bootstrap.
 			report.Checks = append(report.Checks, cli.Check{Name: "hooks", Status: "pass"})
+		case statErr != nil:
+			report.Checks = append(report.Checks, cli.Check{Name: "hooks", Status: "fail", Detail: "hooks path is inaccessible"})
 		default:
 			report.Checks = append(report.Checks, cli.Check{Name: "hooks", Status: "fail", Detail: "hooks path is not a directory"})
 		}
@@ -103,7 +104,7 @@ func (a *App) Run(ctx context.Context, inv cli.Invocation) error {
 		}
 	}
 	if len(inv.Args) < 2 || inv.Args[0] != "hooks" {
-		return &cli.UsageError{Err: errors.New("unknown outgit command")}
+		return &cli.UsageError{Err: errors.New("unknown outflow command")}
 	}
 	if inv.Args[1] == "run" {
 		return a.runHook(ctx, inv)
@@ -279,9 +280,6 @@ func parseHookNames(args []string) ([]string, error) {
 }
 
 func hookError(err error) error {
-	if errors.Is(err, lockx.ErrHeld) {
-		return &cli.RecoveryError{Err: err}
-	}
 	return err
 }
 

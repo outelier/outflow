@@ -182,15 +182,15 @@ func TestAdmissionReportsFilesystemRefusals(t *testing.T) {
 	t.Run("missing git directory", func(t *testing.T) {
 		broken := repo
 		broken.GitDir = filepath.Join(t.TempDir(), "absent-git-dir")
-		err := admitMetadataLayout(broken, filepath.Join(broken.GitDir, "outgit", "run-on-staged"))
+		err := admitMetadataLayout(broken, filepath.Join(broken.GitDir, ".outflow", "run-on-staged"))
 		requireRecovery(t, err, "resolve physical Git metadata directory")
 	})
 
 	t.Run("empty component", func(t *testing.T) {
-		if err := os.MkdirAll(filepath.Join(repo.GitDir, "outgit"), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(repo.GitDir, ".outflow"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		err := validatePhysicalDirectories(repo.GitDir, "outgit//run-on-staged")
+		err := validatePhysicalDirectories(repo.GitDir, ".outflow//run-on-staged")
 		requireRecovery(t, err, "empty component")
 	})
 
@@ -205,7 +205,7 @@ func TestAdmissionReportsFilesystemRefusals(t *testing.T) {
 	t.Run("transaction root read failure", func(t *testing.T) {
 		// A path containing a NUL byte is rejected by every platform, unlike a
 		// regular file or an over-long component, whose error differs per platform.
-		requireRecovery(t, refuseStrandedTransactions("outgit\x00run-on-staged"), "read transaction directory")
+		requireRecovery(t, refuseStrandedTransactions(".outflow\x00run-on-staged"), "read transaction directory")
 	})
 
 	t.Run("transaction root empty", func(t *testing.T) {
@@ -241,28 +241,28 @@ func TestBeginRefusals(t *testing.T) {
 
 	t.Run("unwritable metadata root", func(t *testing.T) {
 		_, repo := testRepo(t)
-		outgit := filepath.Join(repo.GitDir, "outgit")
-		if err := os.MkdirAll(outgit, 0o700); err != nil {
+		outflow := filepath.Join(repo.GitDir, ".outflow")
+		if err := os.MkdirAll(outflow, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(outgit, 0o555); err != nil {
+		if err := os.Chmod(outflow, 0o555); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(outgit, 0o755) })
-		requireUnwritableDirectory(t, outgit)
+		t.Cleanup(func() { _ = os.Chmod(outflow, 0o755) })
+		requireUnwritableDirectory(t, outflow)
 
 		if _, err := Begin(ctx, repo, "unwritable-root"); err == nil {
-			t.Fatal("Begin created metadata below an unwritable outgit directory")
+			t.Fatal("Begin created metadata below an unwritable outflow directory")
 		}
-		if _, err := os.Lstat(filepath.Join(outgit, "run-on-staged")); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Join(outflow, "run-on-staged")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("refused Begin created run-on-staged: %v", err)
 		}
 	})
 
 	t.Run("non-lock lease failure", func(t *testing.T) {
 		_, repo := testRepo(t)
-		runOnStagedRoot := filepath.Join(repo.GitDir, "outgit", "run-on-staged")
-		if err := os.MkdirAll(filepath.Join(runOnStagedRoot, "lock"), 0o700); err != nil {
+		runOnStagedRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
+		if err := os.MkdirAll(filepath.Join(runOnStagedRoot, ".lock"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		_, err := Begin(ctx, repo, "directory-lock")
@@ -300,11 +300,11 @@ func TestBeginRefusals(t *testing.T) {
 
 	t.Run("prepared journal write failure", func(t *testing.T) {
 		_, repo := testRepo(t)
-		runOnStagedRoot := filepath.Join(repo.GitDir, "outgit", "run-on-staged")
+		runOnStagedRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
 		if err := os.MkdirAll(runOnStagedRoot, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(runOnStagedRoot, "lock"), []byte("lease\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(runOnStagedRoot, ".lock"), []byte("lease\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(runOnStagedRoot, 0o555); err != nil {
@@ -322,7 +322,7 @@ func TestBeginRefusals(t *testing.T) {
 
 	t.Run("backup failure after journal", func(t *testing.T) {
 		_, repo := testRepo(t)
-		runOnStagedRoot := filepath.Join(repo.GitDir, "outgit", "run-on-staged")
+		runOnStagedRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
 		txnRoot := filepath.Join(runOnStagedRoot, "txn")
 		if err := os.MkdirAll(txnRoot, 0o700); err != nil {
 			t.Fatal(err)
@@ -574,9 +574,9 @@ func TestIsolateUnstagedRefusals(t *testing.T) {
 
 	t.Run("missing recorded permission", func(t *testing.T) {
 		_, tx := partialPrepared(t, "isolate-missing-perm")
-		// A nil permission map skips the pre-isolation permission comparison and
-		// reaches the permFor refusal that guards publication.
-		tx.Original.Perms = nil
+		// The verified matched set is intact, so only the publication guard's
+		// permFor refusal for a partial path without evidence is exercised.
+		tx.partials[0].Path = "missing-permission.txt"
 		requireRecovery(t, tx.IsolateUnstaged(ctx, []string{"a.txt"}), "no recorded permission")
 		requireJournalPhase(t, tx, PhaseIsolating)
 	})
@@ -817,9 +817,9 @@ func TestRestoreUnstagedRefusals(t *testing.T) {
 		if err := tx.Restage(ctx, []string{"a.txt"}); err != nil {
 			t.Fatal(err)
 		}
-		// A nil permission map skips the pre-restore permission comparison and
-		// reaches the permFor refusal that guards publication.
-		tx.Verified.Perms = nil
+		// The verified matched set is intact, so only the publication guard's
+		// permFor refusal for a partial path without evidence is exercised.
+		tx.partials[0].Path = "missing-permission.txt"
 		requireRecovery(t, tx.RestoreUnstaged(ctx), "no recorded permission")
 		requireJournalPhase(t, tx, PhaseRestoring)
 	})

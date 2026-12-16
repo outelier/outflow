@@ -14,18 +14,18 @@ import (
 	"time"
 )
 
-const pathLimitedHelperArg = "outgit-path-limited-helper"
+const pathLimitedHelperArg = "outflow-path-limited-helper"
 
 // The contract helper prints one marker per stream on every invocation. Real
 // Git commands forward those bytes, so the installed wrapper and the direct
 // control hook must produce the same per-channel counts.
 const (
-	contractStdoutMarker = "outgit-contract-stdout"
-	contractStderrMarker = "outgit-contract-stderr"
+	contractStdoutMarker = "outflow-contract-stdout"
+	contractStderrMarker = "outflow-contract-stderr"
 )
 
 // contractInvocation is one recorded Git-to-hook delivery. The contract tests
-// compare these records between an installed Outgit wrapper and a direct hook
+// compare these records between an installed Outflow wrapper and a direct hook
 // script on an equivalent disposable repository.
 //
 // The fields are the raw observation at the hook boundary. Only fixture paths,
@@ -94,6 +94,47 @@ func runPathLimitedHelper(mode string, files []string) int {
 			return 1
 		}
 		return 0
+	case "hide":
+		if len(files) < 1 {
+			return 2
+		}
+		if err := os.Rename(files[0], files[0]+".hidden"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	case "replace-dir":
+		for _, name := range files {
+			if err := os.Remove(name); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			if err := os.Mkdir(name, 0o755); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			if err := os.WriteFile(filepath.Join(name, "child.txt"), []byte("child\n"), 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
+		return 0
+	case "replace-symlink":
+		if len(files) < 2 {
+			return 2
+		}
+		target := files[0]
+		for _, name := range files[1:] {
+			if err := os.Remove(name); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			if err := os.Symlink(target, name); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
+		return 0
 	}
 	if mode == "reject" {
 		fmt.Fprintln(os.Stderr, "rejected-message")
@@ -120,7 +161,7 @@ func runPathLimitedHelper(mode string, files []string) int {
 
 const pathLimitedCommandTimeout = 90 * time.Second
 
-// pathLimitedCommand runs one fixture build, Git, or Outgit command with a
+// pathLimitedCommand runs one fixture build, Git, or Outflow command with a
 // bounded lifetime and the inherited test environment.
 func pathLimitedCommand(t *testing.T, dir, program string, args ...string) ([]byte, error) {
 	t.Helper()
@@ -209,7 +250,7 @@ func contractEnvironment() map[string]string {
 		if !ok {
 			continue
 		}
-		if strings.HasPrefix(name, "GIT_") || strings.HasPrefix(name, "OUTGIT_") {
+		if strings.HasPrefix(name, "GIT_") || strings.HasPrefix(name, "OUTFLOW_") {
 			env[name] = value
 		}
 	}
@@ -254,6 +295,24 @@ func fixtureGitOutput(args ...string) (string, bool) {
 	return string(output), true
 }
 
+// fixtureGitPath resolves a Git metadata path for the helper process and
+// reports failures instead of letting a missing path look like absent state.
+func fixtureGitPath(name string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), pathLimitedCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--path-format=absolute", "--git-path", name)
+	cmd.WaitDelay = time.Second
+	output, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Clean(strings.TrimRight(string(output), "\r\n"))
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("git returned non-absolute path %q", path)
+	}
+	return path, nil
+}
+
 func appendContractInvocation(path string, record contractInvocation) error {
 	encoded, err := json.Marshal(record)
 	if err != nil {
@@ -273,6 +332,35 @@ func appendContractInvocation(path string, record contractInvocation) error {
 // runPostCommitObserver records what a configured post-commit user command
 // sees after the internal path-limited cleanup. It exits with the requested
 // status so the caller can prove Git ignores it.
+func TestPostCommitObserverReportsGitPathResolutionFailure(t *testing.T) {
+	oldStderr := os.Stderr
+	readPipe, writePipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = writePipe
+	defer func() { os.Stderr = oldStderr }()
+	t.Setenv("PATH", t.TempDir())
+	code := runPostCommitObserver([]string{filepath.Join(t.TempDir(), "observations.jsonl"), "0"})
+	if err := writePipe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = oldStderr
+	output, err := io.ReadAll(readPipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := readPipe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 {
+		t.Fatalf("observer exit = %d, want 1", code)
+	}
+	if !strings.Contains(string(output), "resolve post-commit journal path") {
+		t.Fatalf("observer stderr = %q, want path-resolution error", output)
+	}
+}
+
 func runPostCommitObserver(files []string) int {
 	if len(files) < 2 {
 		return 2
@@ -283,7 +371,11 @@ func runPostCommitObserver(files []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	journal := filepath.Join(".git", "outgit", "run-on-staged", "journal.json")
+	journal, err := fixtureGitPath(".outflow/run-on-staged/journal.json")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve post-commit journal path: %v\n", err)
+		return 1
+	}
 	_, journalErr := os.Stat(journal)
 	observation := pathLimitedObservation{
 		Index:   os.Getenv("GIT_INDEX_FILE"),

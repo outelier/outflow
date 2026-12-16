@@ -1,4 +1,4 @@
-# Outgit configuration. Commands are argv arrays, not shell strings.
+# Outflow configuration. Commands are argv arrays, not shell strings.
 version: 1
 
 run-on-staged:
@@ -16,6 +16,10 @@ run-on-staged:
   #       - [gofmt, -w, "{files}"]
 
 hooks:
-  # Supported keys are pre-commit, commit-msg, and pre-push.
+  # Supported keys are the 16 Git workflow hooks:
+  # applypatch-msg, commit-msg, post-applypatch, post-checkout, post-commit,
+  # post-index-change, post-merge, post-rewrite, pre-applypatch, pre-auto-gc,
+  # pre-commit, pre-merge-commit, pre-push, pre-rebase, prepare-commit-msg,
+  # reference-transaction.
   # pre-commit:
-  #   - [outgit, run-on-staged]
+  #   - [outflow, run-on-staged]

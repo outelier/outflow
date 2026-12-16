@@ -59,7 +59,8 @@ jobs:
               if ! is_sha "$BEFORE_SHA"; then
                 fail "invalid push before SHA"
               fi
-              if is_zero "$BEFORE_SHA"; then
+              if is_zero "$BEFORE_SHA" || ! git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+                echo "Previous tip unavailable; checking all commits reachable from the new tip."
                 range="$AFTER_SHA"
               else
                 range="$BEFORE_SHA..$AFTER_SHA"

@@ -11,12 +11,12 @@ import (
 
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/execx"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/config"
 )
 
-// OutgitExecutable is the literal hook-command executable that an installed
+// OutflowExecutable is the literal hook-command executable that an installed
 // wrapper resolves to the binary it already started.
-const OutgitExecutable = "outgit"
+const OutflowExecutable = "outflow"
 
 // RunOnStagedCommand is the documented literal subcommand that enables the
 // automatic path-limited cleanup role.
@@ -25,7 +25,7 @@ const RunOnStagedCommand = "run-on-staged"
 // IsDirectRunOnStaged reports whether command is the documented direct literal
 // Run on Staged task invocation, not recovery or an indirect invocation.
 func IsDirectRunOnStaged(command []string) bool {
-	if len(command) < 2 || command[0] != OutgitExecutable || command[1] != RunOnStagedCommand {
+	if len(command) < 2 || command[0] != OutflowExecutable || command[1] != RunOnStagedCommand {
 		return false
 	}
 	// Core strips global flags before dispatch; look past them for the subcommand.
@@ -57,7 +57,7 @@ func IsDirectRunOnStaged(command []string) bool {
 // with no shell, and the first failure stops dispatch.
 //
 // selfBinary is the absolute executable a hook wrapper already started. When it
-// is set, a command whose executable is the literal "outgit" runs that binary
+// is set, a command whose executable is the literal "outflow" runs that binary
 // instead of resolving the name through PATH again. Other executables, explicit
 // paths, and PATH itself are left untouched.
 func Dispatch(ctx context.Context, root string, cfg config.Config, name string, args []string, stdin []byte, env []string, selfBinary string, streams cli.Streams) error {
@@ -86,7 +86,7 @@ func Dispatch(ctx context.Context, root string, cfg config.Config, name string, 
 // DispatchNative runs an installed wrapper's commands in the invoking working
 // directory. It inherits the current environment and connects the supplied
 // streams directly, so the child sees Git's own stdin and stdout without any
-// buffering, replay, or Outgit encoding. A nonzero child status is returned as
+// buffering, replay, or Outflow encoding. A nonzero child status is returned as
 // the wrapper's status; only setup and launch failures return an error.
 func DispatchNative(ctx context.Context, cfg config.Config, name string, args []string, selfBinary string, streams cli.Streams) (int, error) {
 	commands, err := configuredCommands(cfg, name)
@@ -111,7 +111,7 @@ func nativeEnv(hook string, command []string) []string {
 	if hook != "pre-commit" || !IsDirectRunOnStaged(command) {
 		return nil
 	}
-	return append(os.Environ(), "OUTGIT_INTERNAL_PRE_COMMIT=1")
+	return append(os.Environ(), "OUTFLOW_INTERNAL_PRE_COMMIT=1")
 }
 
 func runNative(ctx context.Context, argv, env []string, streams cli.Streams) (int, error) {
@@ -149,7 +149,7 @@ func configuredCommands(cfg config.Config, name string) ([][]string, error) {
 
 func commandArgv(command, args []string, selfBinary string) []string {
 	argv := spliceArgs(command, args)
-	if selfBinary != "" && command[0] == OutgitExecutable {
+	if selfBinary != "" && command[0] == OutflowExecutable {
 		argv[0] = selfBinary
 	}
 	return argv

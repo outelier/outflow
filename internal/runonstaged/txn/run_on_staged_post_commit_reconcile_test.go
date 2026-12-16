@@ -10,6 +10,7 @@ package txn
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -352,6 +353,20 @@ func TestAwaitPostCommitCapturesVerifiedTree(t *testing.T) {
 	if journal.CommitTree != strings.TrimSpace(string(runGit(t, repo, "write-tree"))) {
 		t.Fatal("recorded tree does not equal the destination index tree")
 	}
+	raw, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["parent_prepared"]) != "true" || !journal.ParentPrepared {
+		t.Fatalf("production handoff journal parent_prepared = %s / %v, want true", fields["parent_prepared"], journal.ParentPrepared)
+	}
+	if _, ok := fields["patches"]; ok {
+		t.Fatalf("production handoff journal still contains patches: %s", raw)
+	}
 }
 
 func TestAwaitPostCommitRefusesUnprovenOrUnusableState(t *testing.T) {
@@ -642,7 +657,7 @@ func testRestageTemporaryCommitIndexModes(t *testing.T, failure bool) {
 	// temporary index just to refresh its cache while we are inside the
 	// transaction.
 	runGitIndex(t, repo, temp, "update-index", "--refresh")
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "1")
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
 	t.Setenv("GIT_INDEX_FILE", temp)
 
 	tx, err := Begin(ctx, repo, "temporary-restage")
@@ -724,12 +739,12 @@ func TestSameIndexLocationComparesDirectoryAndName(t *testing.T) {
 func TestCheckTemporaryCommitIndexRefusesUnusableTargets(t *testing.T) {
 	_, repo := testRepo(t)
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(repo.GitDir, "next-index-1.lock"))
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "")
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
 	if err := CheckTemporaryCommitIndex(repo); !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "only the owned pre-commit hook") {
 		t.Fatalf("CheckTemporaryCommitIndex(marker missing) = %v", err)
 	}
 
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "1")
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
 
 	missing := filepath.Join(repo.GitDir, "next-index-9.lock")
 	t.Setenv("GIT_INDEX_FILE", missing)

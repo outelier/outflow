@@ -15,7 +15,7 @@ import (
 
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/execx"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/config"
 )
 
 func TestDispatchSplicesArgsAsWholeElementsAndReplaysStdin(t *testing.T) {
@@ -157,15 +157,15 @@ func TestInstalledWrapperForwardsArgsAndSkipsOnlyWithEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("skip only with OUTGIT_SKIP_HOOKS=1", func(t *testing.T) {
+	t.Run("skip only with OUTFLOW_SKIP_HOOKS=1", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			env  []string
 			runs bool
 		}{
 			{"unset", nil, true},
-			{"zero", []string{"OUTGIT_SKIP_HOOKS=0"}, true},
-			{"one", []string{"OUTGIT_SKIP_HOOKS=1"}, false},
+			{"zero", []string{"OUTFLOW_SKIP_HOOKS=0"}, true},
+			{"one", []string{"OUTFLOW_SKIP_HOOKS=1"}, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
@@ -187,7 +187,7 @@ func TestDirectHooksRunIgnoresSkipEnv(t *testing.T) {
 	argsFile := filepath.Join(dir, "direct.args")
 	cfg := config.Config{Version: 1, Hooks: config.Hooks{"pre-commit": {helperCommand("record", argsFile, "{args}")}}}
 	err := Dispatch(context.Background(), t.TempDir(), cfg, "pre-commit", []string{"direct"}, nil,
-		helperEnv(helperArgsFile+"="+argsFile, "OUTGIT_SKIP_HOOKS=1"), "", cli.Streams{})
+		helperEnv(helperArgsFile+"="+argsFile, "OUTFLOW_SKIP_HOOKS=1"), "", cli.Streams{})
 	if err != nil {
 		t.Fatalf("Dispatch() = %v", err)
 	}
@@ -278,14 +278,14 @@ func TestPostCommitDispatchesAsAnOrdinaryConfiguredHook(t *testing.T) {
 	}
 }
 
-// TestDispatchUsesSelfBinaryOnlyForLiteralOutgit pins the scope of the
-// replacement: exactly the literal "outgit" executable switches to the binary
+// TestDispatchUsesSelfBinaryOnlyForLiteralOutflow pins the scope of the
+// replacement: exactly the literal "outflow" executable switches to the binary
 // a wrapper started; PATH lookups for every other name and explicit paths are
 // untouched, and an empty selfBinary keeps the old PATH behavior.
-func TestDispatchUsesSelfBinaryOnlyForLiteralOutgit(t *testing.T) {
+func TestDispatchUsesSelfBinaryOnlyForLiteralOutflow(t *testing.T) {
 	decoyDir := t.TempDir()
-	decoy := copyTestExecutable(t, decoyDir, "outgit")
-	self := copyTestExecutable(t, t.TempDir(), "self-outgit")
+	decoy := copyTestExecutable(t, decoyDir, "outflow")
+	self := copyTestExecutable(t, t.TempDir(), "self-outflow")
 	tool := copyTestExecutable(t, decoyDir, "path-tool")
 	t.Setenv("PATH", decoyDir)
 	env := helperEnv("PATH=" + decoyDir)
@@ -302,8 +302,8 @@ func TestDispatchUsesSelfBinaryOnlyForLiteralOutgit(t *testing.T) {
 		return readLines(t, marker)
 	}
 
-	t.Run("literal outgit uses self binary", func(t *testing.T) {
-		got := run(t, "outgit", self)
+	t.Run("literal outflow uses self binary", func(t *testing.T) {
+		got := run(t, "outflow", self)
 		want := []string{self, "forwarded"}
 		if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 			t.Fatalf("executable record = %q, want %q", got, want)
@@ -311,7 +311,7 @@ func TestDispatchUsesSelfBinaryOnlyForLiteralOutgit(t *testing.T) {
 	})
 
 	t.Run("empty self binary keeps PATH lookup", func(t *testing.T) {
-		got := run(t, "outgit", "")
+		got := run(t, "outflow", "")
 		want := []string{decoy, "forwarded"}
 		if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 			t.Fatalf("executable record = %q, want %q", got, want)
@@ -429,15 +429,15 @@ func TestNativeHookDispatchSplicesStreamsAndStopsAtStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("literal outgit uses the self binary", func(t *testing.T) {
+	t.Run("literal outflow uses the self binary", func(t *testing.T) {
 		decoyDir := t.TempDir()
 		dir := t.TempDir()
-		decoy := copyTestExecutable(t, decoyDir, "outgit")
-		self := copyTestExecutable(t, t.TempDir(), "self-outgit")
+		decoy := copyTestExecutable(t, decoyDir, "outflow")
+		self := copyTestExecutable(t, t.TempDir(), "self-outflow")
 		t.Setenv("PATH", decoyDir)
 		marker := filepath.Join(dir, "executable.record")
 		cfg := config.Config{Version: 1, Hooks: config.Hooks{"pre-commit": {{
-			"outgit", "-test.run=TestHelperProcess", "--", "executable", marker, "{args}",
+			"outflow", "-test.run=TestHelperProcess", "--", "executable", marker, "{args}",
 		}}}}
 		status, err := DispatchNative(context.Background(), cfg, "pre-commit", []string{"forwarded"}, self, cli.Streams{})
 		if err != nil || status != 0 {
@@ -458,8 +458,8 @@ func TestNativeHookDispatchSplicesStreamsAndStopsAtStatus(t *testing.T) {
 // only the direct literal Run on Staged child, not unrelated sibling commands,
 // and that the generated wrapper no longer exports it process-wide.
 func TestDispatchNativeScopesThePreCommitContextMarker(t *testing.T) {
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "stale")
-	if err := os.Unsetenv("OUTGIT_INTERNAL_PRE_COMMIT"); err != nil {
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "stale")
+	if err := os.Unsetenv("OUTFLOW_INTERNAL_PRE_COMMIT"); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(helperFlag, "1")
@@ -468,8 +468,8 @@ func TestDispatchNativeScopesThePreCommitContextMarker(t *testing.T) {
 	t.Setenv(runOnStagedMarkerEnv, direct)
 	shim := copyTestExecutable(t, t.TempDir(), "marker-shim")
 	cfg := config.Config{Version: 1, Hooks: config.Hooks{"pre-commit": {
-		{"outgit", "run-on-staged"},
-		helperCommand("env", sibling, "OUTGIT_INTERNAL_PRE_COMMIT"),
+		{"outflow", "run-on-staged"},
+		helperCommand("env", sibling, "OUTFLOW_INTERNAL_PRE_COMMIT"),
 	}}}
 
 	status, err := DispatchNative(t.Context(), cfg, "pre-commit", nil, shim, cli.Streams{Out: io.Discard, Err: io.Discard})
@@ -482,7 +482,7 @@ func TestDispatchNativeScopesThePreCommitContextMarker(t *testing.T) {
 	if got := string(readFile(t, sibling)); got != "<unset>" {
 		t.Fatalf("sibling marker = %q, want <unset>", got)
 	}
-	if wrapper := wrapperScript("/opt/outgit", "pre-commit"); bytes.Contains(wrapper, []byte("OUTGIT_INTERNAL_PRE_COMMIT")) {
+	if wrapper := wrapperScript("/opt/outflow", "pre-commit"); bytes.Contains(wrapper, []byte("OUTFLOW_INTERNAL_PRE_COMMIT")) {
 		t.Fatalf("wrapper still exports the marker: %q", wrapper)
 	}
 }
@@ -522,13 +522,13 @@ func TestRecoveryDoesNotEnableAutomaticCleanup(t *testing.T) {
 		{"--config", "recover", "--cwd=somewhere", "recover"},
 		{"--", "recover"},
 	} {
-		command := append([]string{"outgit", "run-on-staged"}, args...)
+		command := append([]string{"outflow", "run-on-staged"}, args...)
 		if IsDirectRunOnStaged(command) {
 			t.Errorf("recovery classified as a staged task run: %q", command)
 		}
 	}
 	for _, args := range [][]string{{"--scope", "recover"}, {"--"}} {
-		command := append([]string{"outgit", "run-on-staged"}, args...)
+		command := append([]string{"outflow", "run-on-staged"}, args...)
 		if !IsDirectRunOnStaged(command) {
 			t.Errorf("staged task run not recognized: %q", command)
 		}

@@ -22,25 +22,25 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/outelier/outgit/internal/testgit"
+	"github.com/outelier/outflow/internal/testgit"
 )
 
 const (
-	fakeGitFixtureEnv    = "OUTGIT_TEST_FAKE_GIT"
-	fakeGitRealEnv       = "OUTGIT_TEST_FAKE_GIT_REAL"
-	fakeGitModeEnv       = "OUTGIT_TEST_FAKE_GIT_MODE"
-	fakeGitMatchEnv      = "OUTGIT_TEST_FAKE_GIT_MATCH"
-	fakeGitOIDEnv        = "OUTGIT_FAKE_GIT_OID"
-	fakeGitDriftEnv      = "OUTGIT_FAKE_GIT_DRIFT"
-	fakeGitCounterEnv    = "OUTGIT_FAKE_GIT_COUNTER"
-	fakeGitCountEnv      = "OUTGIT_FAKE_GIT_COUNT"
-	fakeGitChmodEnv      = "OUTGIT_FAKE_GIT_CHMOD"
-	fakeGitChmodPathEnv  = "OUTGIT_FAKE_GIT_CHMOD_PATH"
-	fakeGitPathOutputEnv = "OUTGIT_FAKE_GIT_PATH_OUTPUT"
-	fakeGitExitEnv       = "OUTGIT_FAKE_GIT_EXIT"
-	fakeGitOriginalPath  = "OUTGIT_FAKE_GIT_ORIGINAL_PATH"
-	fakeGitSealFileEnv   = "OUTGIT_FAKE_GIT_SEAL_FILE"
-	fakeGitSealDirEnv    = "OUTGIT_FAKE_GIT_SEAL_DIR"
+	fakeGitFixtureEnv    = "OUTFLOW_TEST_FAKE_GIT"
+	fakeGitRealEnv       = "OUTFLOW_TEST_FAKE_GIT_REAL"
+	fakeGitModeEnv       = "OUTFLOW_TEST_FAKE_GIT_MODE"
+	fakeGitMatchEnv      = "OUTFLOW_TEST_FAKE_GIT_MATCH"
+	fakeGitOIDEnv        = "OUTFLOW_FAKE_GIT_OID"
+	fakeGitDriftEnv      = "OUTFLOW_FAKE_GIT_DRIFT"
+	fakeGitCounterEnv    = "OUTFLOW_FAKE_GIT_COUNTER"
+	fakeGitCountEnv      = "OUTFLOW_FAKE_GIT_COUNT"
+	fakeGitChmodEnv      = "OUTFLOW_FAKE_GIT_CHMOD"
+	fakeGitChmodPathEnv  = "OUTFLOW_FAKE_GIT_CHMOD_PATH"
+	fakeGitPathOutputEnv = "OUTFLOW_FAKE_GIT_PATH_OUTPUT"
+	fakeGitExitEnv       = "OUTFLOW_FAKE_GIT_EXIT"
+	fakeGitOriginalPath  = "OUTFLOW_FAKE_GIT_ORIGINAL_PATH"
+	fakeGitSealFileEnv   = "OUTFLOW_FAKE_GIT_SEAL_FILE"
+	fakeGitSealDirEnv    = "OUTFLOW_FAKE_GIT_SEAL_DIR"
 )
 
 var (
@@ -92,7 +92,7 @@ func copyTestExecutable() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir, err := os.MkdirTemp("", "outgit-fake-git-")
+	dir, err := os.MkdirTemp("", "outflow-fake-git-")
 	if err != nil {
 		return "", err
 	}
@@ -507,7 +507,7 @@ func TestCaptureOriginalsRefusesUnsyncedPrivateBlob(t *testing.T) {
 	indexBefore := indexSnapshot(t, txn)
 
 	installFakeGit(t, "bogus-oid", fakeGitCommand("hash-object", "-w"), map[string]string{
-		"OUTGIT_FAKE_GIT_OID": zeroOID(),
+		"OUTFLOW_FAKE_GIT_OID": zeroOID(),
 	})
 	requirePlainErrorIs(t, txn.captureOriginals(ctx, map[string]string{"a.txt": zeroOID()}), fs.ErrNotExist)
 	requireIndexSHA(t, txn, indexBefore)
@@ -567,7 +567,7 @@ func TestPreparePartialsRefusesCorruptCheckedOutBase(t *testing.T) {
 		txn, _, entries := stagePartial(t, "partials-base-sync")
 		indexBefore := indexSnapshot(t, txn)
 		installFakeGit(t, "bogus-oid", fakeGitCommand("hash-object", "-w"), map[string]string{
-			"OUTGIT_FAKE_GIT_OID": zeroOID(),
+			"OUTFLOW_FAKE_GIT_OID": zeroOID(),
 		})
 
 		_, err := txn.preparePartials(ctx, []string{"a.txt"}, entries, map[string]string{"a.txt": zeroOID()})
@@ -612,7 +612,7 @@ func TestPrepareCandidatesRefusesCorruptPrivatePostimage(t *testing.T) {
 		txn.partials = []PartialRecord{partial}
 		indexBefore := indexSnapshot(t, txn)
 		installFakeGit(t, "bogus-oid", fakeGitCommand("hash-object", "-w"), map[string]string{
-			"OUTGIT_FAKE_GIT_OID": zeroOID(),
+			"OUTFLOW_FAKE_GIT_OID": zeroOID(),
 		})
 
 		requirePlainErrorIs(t, txn.prepareCandidates(ctx, map[string]string{"a.txt": zeroOID()}), fs.ErrNotExist)
@@ -637,7 +637,7 @@ func TestPrepareCandidatesRefusesCorruptPrivatePostimage(t *testing.T) {
 		txn.partials = []PartialRecord{partial}
 		indexBefore := indexSnapshot(t, txn)
 		installFakeGit(t, "bogus-oid", fakeGitPath(filepath.Join("reconcile", "candidate")), map[string]string{
-			"OUTGIT_FAKE_GIT_OID": zeroOID(),
+			"OUTFLOW_FAKE_GIT_OID": zeroOID(),
 		})
 
 		requirePlainErrorIs(t, txn.prepareCandidates(ctx, map[string]string{"a.txt": taskOID}), fs.ErrNotExist)
@@ -725,7 +725,7 @@ func TestRestoreBlobRefusesFailedPublication(t *testing.T) {
 		txn, root, oid := restoreBlobFixture(t, "restore-temp-mismatch")
 		indexBefore := indexSnapshot(t, txn)
 		installFakeGit(t, "bogus-oid", fakeGitPath(".run-on-staged-restore-"), map[string]string{
-			"OUTGIT_FAKE_GIT_OID": zeroOID(),
+			"OUTFLOW_FAKE_GIT_OID": zeroOID(),
 		})
 
 		requireRecovery(t, txn.restoreBlob(ctx, oid, "out.txt", 0o644, ""), "restore temp")
@@ -758,7 +758,7 @@ func TestRestoreBlobRefusesFailedPublication(t *testing.T) {
 		txn, root, oid := restoreBlobFixture(t, "restore-destination-drift")
 		indexBefore := indexSnapshot(t, txn)
 		installFakeGit(t, "drift", fakeGitCommand("cat-file", "blob"), map[string]string{
-			"OUTGIT_FAKE_GIT_DRIFT": filepath.Join(root, "out.txt"),
+			"OUTFLOW_FAKE_GIT_DRIFT": filepath.Join(root, "out.txt"),
 		})
 
 		requireRecovery(t, txn.restoreBlob(ctx, oid, "out.txt", 0o644, ""), "checkpoint recorded it absent")
@@ -773,11 +773,11 @@ func TestRestoreBlobRefusesFailedPublication(t *testing.T) {
 		txn, root, oid := restoreBlobFixture(t, "restore-published-fingerprint")
 		indexBefore := indexSnapshot(t, txn)
 		installFakeGit(t, "fail-at", fakeGitCommand("hash-object"), map[string]string{
-			"OUTGIT_FAKE_GIT_COUNT":      "2",
-			"OUTGIT_FAKE_GIT_COUNTER":    filepath.Join(t.TempDir(), "count"),
-			"OUTGIT_FAKE_GIT_OID":        zeroOID(),
-			"OUTGIT_FAKE_GIT_CHMOD":      "600",
-			"OUTGIT_FAKE_GIT_CHMOD_PATH": filepath.Join(root, "out.txt"),
+			"OUTFLOW_FAKE_GIT_COUNT":      "2",
+			"OUTFLOW_FAKE_GIT_COUNTER":    filepath.Join(t.TempDir(), "count"),
+			"OUTFLOW_FAKE_GIT_OID":        zeroOID(),
+			"OUTFLOW_FAKE_GIT_CHMOD":      "600",
+			"OUTFLOW_FAKE_GIT_CHMOD_PATH": filepath.Join(root, "out.txt"),
 		})
 
 		requirePlainFailure(t, txn.restoreBlob(ctx, oid, "out.txt", 0o644, ""), "injected git failure")
@@ -792,9 +792,9 @@ func TestRestoreBlobRefusesFailedPublication(t *testing.T) {
 		txn, root, oid := restoreBlobFixture(t, "restore-published-mismatch")
 		indexBefore := indexSnapshot(t, txn)
 		installFakeGit(t, "bogus-at", fakeGitCommand("hash-object"), map[string]string{
-			"OUTGIT_FAKE_GIT_COUNT":   "2",
-			"OUTGIT_FAKE_GIT_COUNTER": filepath.Join(t.TempDir(), "count"),
-			"OUTGIT_FAKE_GIT_OID":     zeroOID(),
+			"OUTFLOW_FAKE_GIT_COUNT":   "2",
+			"OUTFLOW_FAKE_GIT_COUNTER": filepath.Join(t.TempDir(), "count"),
+			"OUTFLOW_FAKE_GIT_OID":     zeroOID(),
 		})
 
 		requireRecovery(t, txn.restoreBlob(ctx, oid, "out.txt", 0o644, ""), "restored worktree")
@@ -809,10 +809,10 @@ func TestRestoreBlobRefusesFailedPublication(t *testing.T) {
 		indexBefore := indexSnapshot(t, txn)
 		t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "out.txt"), 0o644) })
 		installFakeGit(t, "chmod-at", fakeGitCommand("hash-object"), map[string]string{
-			"OUTGIT_FAKE_GIT_COUNT":      "2",
-			"OUTGIT_FAKE_GIT_COUNTER":    filepath.Join(t.TempDir(), "count"),
-			"OUTGIT_FAKE_GIT_CHMOD":      "444",
-			"OUTGIT_FAKE_GIT_CHMOD_PATH": filepath.Join(root, "out.txt"),
+			"OUTFLOW_FAKE_GIT_COUNT":      "2",
+			"OUTFLOW_FAKE_GIT_COUNTER":    filepath.Join(t.TempDir(), "count"),
+			"OUTFLOW_FAKE_GIT_CHMOD":      "444",
+			"OUTFLOW_FAKE_GIT_CHMOD_PATH": filepath.Join(root, "out.txt"),
 		})
 
 		requireRecovery(t, txn.restoreBlob(ctx, oid, "out.txt", 0o644, ""), "permissions")

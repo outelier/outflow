@@ -20,8 +20,18 @@ const (
 	IndexReal                = "real"
 	IndexAlternateStandalone = "alternate_standalone"
 	IndexTemporaryCommit     = "temporary_commit"
-	IndexParentPrepared      = "parent_prepared"
 )
+
+// validateIndexRole accepts only the durable effective-index roles recorded in
+// a journal. Every phase, including committed cleanup, validates it first.
+func validateIndexRole(role string) error {
+	switch role {
+	case IndexReal, IndexAlternateStandalone, IndexTemporaryCommit:
+		return nil
+	default:
+		return recoveryf("unsupported journal index_role %q", role)
+	}
+}
 
 // IndexEntry is one stage-0 (or unmerged) effective-index entry.
 type IndexEntry struct {
@@ -187,7 +197,7 @@ func validateIndexMode(path string, mode os.FileMode) error {
 func checkIndexLock(path string) error {
 	lock := path + ".lock"
 	if _, err := os.Lstat(lock); err == nil {
-		return recoveryf("Git index lock %q is active; retry after it clears (Outgit never removes it)", lock)
+		return recoveryf("Git index lock %q is active; retry after it clears (Outflow never removes it)", lock)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -239,7 +249,7 @@ func (t *Transaction) validateIndexedPaths(ctx context.Context, matched []string
 
 // validateIndexFlags refuses matched paths whose unstaged changes Git is
 // hiding: assume-unchanged and skip-worktree. The read-only `ls-files -v -z`
-// form reports the raw tag byte and a literal NUL-terminated path. Outgit never
+// form reports the raw tag byte and a literal NUL-terminated path. Outflow never
 // clears these flags; the user must resolve them before another transaction.
 func (t *Transaction) validateIndexFlags(ctx context.Context, matched []string) error {
 	if len(matched) == 0 {

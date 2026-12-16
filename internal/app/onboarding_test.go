@@ -12,11 +12,11 @@ import (
 func TestOnboardingPinsExactBootstrapRC(t *testing.T) {
 	const version = "0.1.0-rc.0"
 	dir := t.TempDir()
-	binary := filepath.Join(dir, "outgit")
+	binary := filepath.Join(dir, "outflow")
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	build := exec.CommandContext(t.Context(), "go", "build", "-ldflags=-X main.version="+version, "-o", binary, "../../cmd/outgit")
+	build := exec.CommandContext(t.Context(), "go", "build", "-ldflags=-X main.version="+version, "-o", binary, "../../cmd/outflow")
 	if data, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build bootstrap RC: %v\n%s", err, data)
 	}
@@ -26,9 +26,9 @@ func TestOnboardingPinsExactBootstrapRC(t *testing.T) {
 	}
 	digest := sha256.Sum256(data)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	resolved, err := exec.LookPath("outgit")
+	resolved, err := exec.LookPath("outflow")
 	if err != nil || resolved != binary {
-		t.Fatalf("PATH resolved outgit to %q, want %q: %v", resolved, binary, err)
+		t.Fatalf("PATH resolved outflow to %q, want %q: %v", resolved, binary, err)
 	}
 	data, err = os.ReadFile(resolved)
 	if err != nil || sha256.Sum256(data) != digest {

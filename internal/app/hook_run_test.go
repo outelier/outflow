@@ -20,7 +20,7 @@ import (
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/execx"
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/config"
 )
 
 type hookCall struct {
@@ -257,7 +257,7 @@ func TestHookRunNoRepositoryIsOperational(t *testing.T) {
 }
 
 func TestDirectHookRunIgnoresSkipEnvironment(t *testing.T) {
-	t.Setenv("OUTGIT_SKIP_HOOKS", "1")
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "1")
 	dir, configPath := hookRepository(t)
 	var call hookCall
 	a := recordingApp(&call, nil)
@@ -266,7 +266,7 @@ func TestDirectHookRunIgnoresSkipEnvironment(t *testing.T) {
 		t.Fatalf("exit = %d, stderr=%q", code, errOut)
 	}
 	if !call.called {
-		t.Fatal("OUTGIT_SKIP_HOOKS bypassed a direct run")
+		t.Fatal("OUTFLOW_SKIP_HOOKS bypassed a direct run")
 	}
 }
 
@@ -362,6 +362,16 @@ func TestHookRunRejectsTypedInternalShape(t *testing.T) {
 	}
 }
 
+func TestManualHooksRunConfiguredEmptyPreCommitSucceedsSilently(t *testing.T) {
+	dir := initRepository(t)
+	configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit: []\n")
+	code, out, errOut := runHookCLI(t, New("devel").(*App), dir, configPath, strings.NewReader("payload"),
+		"hooks", "run", "pre-commit", "unused", "--flag")
+	if code != cli.ExitOK || out != "" || errOut != "" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q, want a silent successful empty hook", code, out, errOut)
+	}
+}
+
 func TestHookRunManualPostCommitRequiresConfig(t *testing.T) {
 	dir := initRepository(t)
 	configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit: [[tool]]\n")
@@ -412,6 +422,9 @@ func TestHookRunRealDispatchFailureIsOperational(t *testing.T) {
 	code, out, errOut := runHookCLI(t, New("devel").(*App), dir, configPath, nil, "hooks", "run", "pre-commit")
 	if strings.Count(errOut, "definitely-not-a-subcommand") != 1 {
 		t.Fatalf("child stderr duplicated or missing: %q", errOut)
+	}
+	if strings.Count(errOut, "command exited with status 1") != 1 {
+		t.Fatalf("failure status diagnostic count = %d in %q", strings.Count(errOut, "command exited with status 1"), errOut)
 	}
 	if code != cli.ExitError {
 		t.Fatalf("exit = %d, want %d", code, cli.ExitError)
@@ -466,11 +479,11 @@ func TestWrapperArgv(t *testing.T) {
 		argv []string
 		want bool
 	}{
-		{"wrapper command", []string{"/opt/outgit", "--", "hooks", "run", "pre-commit"}, true},
-		{"wrapper post-commit command", []string{"/opt/outgit", "--", "hooks", "run", "post-commit"}, true},
-		{"manual command", []string{"/opt/outgit", "hooks", "run", "pre-commit"}, false},
-		{"other command with terminator", []string{"/opt/outgit", "--", "run-on-staged"}, false},
-		{"missing arguments", []string{"/opt/outgit", "--", "hooks"}, false},
+		{"wrapper command", []string{"/opt/outflow", "--", "hooks", "run", "pre-commit"}, true},
+		{"wrapper post-commit command", []string{"/opt/outflow", "--", "hooks", "run", "post-commit"}, true},
+		{"manual command", []string{"/opt/outflow", "hooks", "run", "pre-commit"}, false},
+		{"other command with terminator", []string{"/opt/outflow", "--", "run-on-staged"}, false},
+		{"missing arguments", []string{"/opt/outflow", "--", "hooks"}, false},
 		{"empty", nil, false},
 	}
 	for _, tc := range cases {
@@ -489,7 +502,7 @@ func TestDefaultWrapperInvocationMatchesProcessArgv(t *testing.T) {
 }
 
 func TestDispatchSelfBinaryResolvesOnlyWhenNeeded(t *testing.T) {
-	literal := [][]string{{"outgit", "run-on-staged"}}
+	literal := [][]string{{"outflow", "run-on-staged"}}
 	unrelated := [][]string{{"tool", "{args}"}}
 	emptyCommand := [][]string{{}}
 	for _, tc := range []struct {
@@ -501,10 +514,10 @@ func TestDispatchSelfBinaryResolvesOnlyWhenNeeded(t *testing.T) {
 		wantLookup bool
 		wantError  bool
 	}{
-		{"wrapper with literal outgit", func() bool { return true }, literal, nil, "/opt/outgit", true, false},
-		{"manual with literal outgit", func() bool { return false }, literal, nil, "", false, false},
-		{"nil seam with literal outgit", nil, literal, nil, "", false, false},
-		{"wrapper without literal outgit", func() bool { return true }, unrelated, errors.New("unavailable"), "", false, false},
+		{"wrapper with literal outflow", func() bool { return true }, literal, nil, "/opt/outflow", true, false},
+		{"manual with literal outflow", func() bool { return false }, literal, nil, "", false, false},
+		{"nil seam with literal outflow", nil, literal, nil, "", false, false},
+		{"wrapper without literal outflow", func() bool { return true }, unrelated, errors.New("unavailable"), "", false, false},
 		{"wrapper with empty command", func() bool { return true }, emptyCommand, errors.New("unavailable"), "", false, false},
 		{"wrapper with unnamed executable fails closed", func() bool { return true }, literal, errors.New("unavailable"), "", true, true},
 	} {
@@ -517,7 +530,7 @@ func TestDispatchSelfBinaryResolvesOnlyWhenNeeded(t *testing.T) {
 				if tc.execError != nil {
 					return "", tc.execError
 				}
-				return "/opt/outgit", nil
+				return "/opt/outflow", nil
 			}
 			got, err := a.dispatchSelfBinary("pre-commit", tc.commands)
 			if lookedUp != tc.wantLookup {
@@ -538,20 +551,20 @@ func TestDispatchSelfBinaryResolvesOnlyWhenNeeded(t *testing.T) {
 
 func TestHookRunForwardsSelfBinaryOnlyFromWrapperInvocation(t *testing.T) {
 	dir := initRepository(t)
-	configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outgit, hooks, status]\n")
+	configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outflow, hooks, status]\n")
 	for _, tc := range []struct {
 		name    string
 		invoked bool
 		want    string
 	}{
-		{"wrapper", true, "/opt/outgit"},
+		{"wrapper", true, "/opt/outflow"},
 		{"manual", false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var call hookCall
 			a := recordingApp(&call, nil)
 			a.wrapperInvoked = func() bool { return tc.invoked }
-			a.executable = func() (string, error) { return "/opt/outgit", nil }
+			a.executable = func() (string, error) { return "/opt/outflow", nil }
 			code, _, errOut := runHookCLI(t, a, dir, configPath, nil, "hooks", "run", "pre-commit")
 			if code != cli.ExitOK {
 				t.Fatalf("exit = %d, stderr=%q", code, errOut)
@@ -563,13 +576,13 @@ func TestHookRunForwardsSelfBinaryOnlyFromWrapperInvocation(t *testing.T) {
 	}
 }
 
-func TestHookRunSkipsSelfBinaryLookupWithoutLiteralOutgit(t *testing.T) {
+func TestHookRunSkipsSelfBinaryLookupWithoutLiteralOutflow(t *testing.T) {
 	dir, configPath := hookRepository(t)
 	var call hookCall
 	a := recordingApp(&call, nil)
 	a.wrapperInvoked = func() bool { return true }
 	a.executable = func() (string, error) {
-		t.Fatal("executable was looked up for a hook without a literal outgit command")
+		t.Fatal("executable was looked up for a hook without a literal outflow command")
 		return "", nil
 	}
 	code, _, errOut := runHookCLI(t, a, dir, configPath, nil, "hooks", "run", "pre-commit")
@@ -583,7 +596,7 @@ func TestHookRunSkipsSelfBinaryLookupWithoutLiteralOutgit(t *testing.T) {
 
 func TestInstalledHookFailsClosedWhenExecutableIsUnknown(t *testing.T) {
 	dir := initRepository(t)
-	configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outgit, run-on-staged]\n")
+	configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outflow, run-on-staged]\n")
 	failure := errors.New("process executable unavailable")
 
 	var call hookCall
@@ -641,7 +654,7 @@ func TestInstalledHookMapsLifecycleAndSetup(t *testing.T) {
 	}
 
 	t.Run("skip environment suppresses the command", func(t *testing.T) {
-		t.Setenv("OUTGIT_SKIP_HOOKS", "1")
+		t.Setenv("OUTFLOW_SKIP_HOOKS", "1")
 		var call hookCall
 		if code := newApp(&call, 47, nil).runInstalledHook(context.Background(), "pre-commit", nil, cli.Streams{}); code != cli.ExitOK || call.called {
 			t.Fatalf("code = %d, called = %v", code, call.called)
@@ -682,7 +695,7 @@ func TestInstalledHookMapsLifecycleAndSetup(t *testing.T) {
 
 	t.Run("self binary lookup failure is operational", func(t *testing.T) {
 		dir := initRepository(t)
-		writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outgit, run-on-staged]\n")
+		writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outflow, run-on-staged]\n")
 		t.Chdir(dir)
 		a := newApp(&hookCall{}, 0, nil)
 		a.executable = func() (string, error) { return "", errors.New("executable unavailable") }
@@ -736,21 +749,21 @@ func TestInstalledHookMapsLifecycleAndSetup(t *testing.T) {
 		}
 	})
 
-	t.Run("literal outgit resolves the running binary", func(t *testing.T) {
+	t.Run("literal outflow resolves the running binary", func(t *testing.T) {
 		dir := initRepository(t)
-		writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outgit, run-on-staged]\n")
+		writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outflow, run-on-staged]\n")
 		t.Chdir(dir)
 		var call hookCall
 		a := newApp(&call, 0, nil)
-		a.executable = func() (string, error) { return "/abs/outgit", nil }
-		if code := a.runInstalledHook(context.Background(), "pre-commit", nil, cli.Streams{}); code != 0 || call.selfBinary != "/abs/outgit" {
+		a.executable = func() (string, error) { return "/abs/outflow", nil }
+		if code := a.runInstalledHook(context.Background(), "pre-commit", nil, cli.Streams{}); code != 0 || call.selfBinary != "/abs/outflow" {
 			t.Fatalf("code = %d, selfBinary = %q", code, call.selfBinary)
 		}
 	})
 }
 
 func TestRunInstalledHookEntryPoint(t *testing.T) {
-	t.Setenv("OUTGIT_SKIP_HOOKS", "0")
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "0")
 	var errOut bytes.Buffer
 	if code := RunInstalledHook(context.Background(), "bogus", nil, cli.Streams{Err: &errOut}); code != cli.ExitUsage || errOut.Len() == 0 {
 		t.Fatalf("code = %d, stderr = %q", code, errOut.String())
@@ -802,7 +815,7 @@ func TestGitMetadataHookIsNoop(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				writeConfigAt(t, filepath.Join(repo.GitDir, "outgit.yaml"), fmt.Sprintf("version: 1\nhooks:\n  %s: [[definitely-missing-outgit-hook-command]]\n", name))
+				writeConfigAt(t, filepath.Join(repo.GitDir, "outflow.yaml"), fmt.Sprintf("version: 1\nhooks:\n  %s: [[definitely-missing-outflow-hook-command]]\n", name))
 				t.Chdir(repo.GitDir)
 				if mode == "git-dir-dot" {
 					t.Setenv("GIT_DIR", ".")
@@ -876,10 +889,10 @@ func TestManualPostCommitDoesNotReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(t.TempDir(), "manual-post-commit")
-	t.Setenv("OUTGIT_POST_MARKER", marker)
+	t.Setenv("OUTFLOW_POST_MARKER", marker)
 	configPath := writeConfig(t, dir, fmt.Sprintf("version: 1\nhooks:\n  post-commit:\n    - %s\n", markerCommand(t)))
 	writePostCommitJournal(t, repo)
-	journalPath := filepath.Join(repo.GitDir, "outgit", "run-on-staged", "journal.json")
+	journalPath := filepath.Join(repo.GitDir, ".outflow", "run-on-staged", "journal.json")
 	journalBefore := mustRead(t, journalPath)
 	indexBefore, indexPresent, indexInfo := readFileIfExists(t, repo.IndexPath)
 
@@ -901,7 +914,7 @@ func TestManualPostCommitDoesNotReconcile(t *testing.T) {
 }
 
 // TestGitNativeHookContracts triggers every supported hook through a real Git
-// operation and the actual installed Outgit wrapper. Each case also runs a
+// operation and the actual installed Outflow wrapper. Each case also runs a
 // direct hook script on an equivalent disposable repository, then requires the
 // observed cwd, argv, stdin, Git-provided environment, and editable files to
 // match after normalizing fixture paths, object IDs, and timestamps.
@@ -957,7 +970,7 @@ func contractEnv() []string {
 	var result []string
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(name, "GIT_") || name == "OUTGIT_SKIP_HOOKS" || name == "OUTGIT_INTERNAL_PRE_COMMIT" {
+		if strings.HasPrefix(name, "GIT_") || name == "OUTFLOW_SKIP_HOOKS" || name == "OUTFLOW_INTERNAL_PRE_COMMIT" {
 			continue
 		}
 		result = append(result, entry)
@@ -1735,9 +1748,9 @@ func testPostIndexChangeContract(t *testing.T, binary string) {
 }
 
 // TestPostCommitMarkerHelper is the re-executed test binary used as a marker
-// command. It stays inert unless OUTGIT_POST_MARKER names an output path.
+// command. It stays inert unless OUTFLOW_POST_MARKER names an output path.
 func TestPostCommitMarkerHelper(t *testing.T) {
-	path := os.Getenv("OUTGIT_POST_MARKER")
+	path := os.Getenv("OUTFLOW_POST_MARKER")
 	if path == "" {
 		return
 	}

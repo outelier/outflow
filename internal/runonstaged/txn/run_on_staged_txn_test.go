@@ -37,7 +37,7 @@ func testRepo(t *testing.T) (string, gitx.Repository) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, writeErr := config.WriteString("\n[user]\n\tname = Outgit Test Fixture\n\temail = fixture@outgit.invalid\n[core]\n\tautocrlf = false\n\tlongpaths = true\n")
+	_, writeErr := config.WriteString("\n[user]\n\tname = Outflow Test Fixture\n\temail = fixture@outflow.invalid\n[core]\n\tautocrlf = false\n\tlongpaths = true\n")
 	if err := errors.Join(writeErr, config.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func unstagedDiff(t *testing.T, repo gitx.Repository, path string) []byte {
 
 func journalPath(t *testing.T, repo gitx.Repository) string {
 	t.Helper()
-	path, err := gitPath(context.Background(), repo, "outgit/run-on-staged/journal.json")
+	path, err := gitPath(context.Background(), repo, ".outflow/run-on-staged/journal.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,8 +317,11 @@ func TestLockAcquiredBeforeJournalAndConcurrentContenderCannotChangeIt(t *testin
 		t.Fatal(err)
 	}
 
-	if _, err := Begin(context.Background(), repo, "loser"); !errors.Is(err, ErrRecoveryRequired) || !errors.Is(err, lockx.ErrHeld) {
-		t.Fatalf("contender error = %v, want ErrRecoveryRequired wrapping lockx.ErrHeld", err)
+	if _, err := Begin(context.Background(), repo, "loser"); !errors.Is(err, lockx.ErrHeld) || errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("contender error = %v, want direct lockx.ErrHeld without recovery semantics", err)
+	}
+	if _, err := Begin(context.Background(), repo, "loser-again"); err == nil || strings.Contains(strings.ToLower(err.Error()), "recovery required") {
+		t.Fatalf("contender error = %q, reported misleading recovery wording", err)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -813,7 +816,7 @@ func TestBeginRefusesInterruptedJournalWithoutDeletingIt(t *testing.T) {
 func TestBeginRefusesOrphanTransactionDirectory(t *testing.T) {
 	t.Parallel()
 	_, repo := testRepo(t)
-	dir, err := gitPath(context.Background(), repo, "outgit/run-on-staged/txn/orphan")
+	dir, err := gitPath(context.Background(), repo, ".outflow/run-on-staged/txn/orphan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -855,7 +858,7 @@ func TestReadJournalValidatesSchemaAndJSON(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "journal.json")
 
-	valid := Journal{SchemaVersion: JournalSchemaVersion, ID: "x", Phase: PhasePrepared}
+	valid := Journal{SchemaVersion: JournalSchemaVersion, ID: "x", Phase: PhasePrepared, IndexRole: IndexReal}
 	data, err := json.Marshal(valid)
 	if err != nil {
 		t.Fatal(err)
@@ -889,7 +892,7 @@ func TestReadJournalValidatesSchemaAndJSON(t *testing.T) {
 		t.Fatalf("phase error = %v, want ErrRecoveryRequired", err)
 	}
 
-	awaiting, err := json.Marshal(Journal{SchemaVersion: JournalSchemaVersion, ID: "g31", Phase: PhaseAwaitingPostCommit})
+	awaiting, err := json.Marshal(Journal{SchemaVersion: JournalSchemaVersion, ID: "g31", Phase: PhaseAwaitingPostCommit, IndexRole: IndexTemporaryCommit})
 	if err != nil {
 		t.Fatal(err)
 	}

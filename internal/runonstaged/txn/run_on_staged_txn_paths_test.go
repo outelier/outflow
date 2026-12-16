@@ -48,7 +48,7 @@ func TestBeginRejectsResolvedMetadataEscape(t *testing.T) {
 
 	outside := filepath.Join(t.TempDir(), "outside", "journal.json")
 	installFakeGit(t, "bogus-oid",
-		fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", "outgit/run-on-staged/journal.json"),
+		fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", ".outflow/run-on-staged/journal.json"),
 		map[string]string{fakeGitOIDEnv: outside},
 	)
 

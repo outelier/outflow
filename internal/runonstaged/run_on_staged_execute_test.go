@@ -97,6 +97,45 @@ func TestHelperProcess(t *testing.T) {
 		}
 		helperFprintln(os.Stderr, args[2])
 		os.Exit(7)
+	case "fail":
+		if len(args) < 2 {
+			os.Exit(2)
+		}
+		helperFprintln(os.Stderr, args[1])
+		os.Exit(7)
+	case "require-end-end":
+		if len(args) < 5 {
+			os.Exit(2)
+		}
+		if err := os.WriteFile(args[3], []byte("started"), 0o600); err != nil {
+			os.Exit(1)
+		}
+		if _, err := os.Stat(args[1]); err != nil {
+			_ = os.WriteFile(args[2], []byte("overlap"), 0o600)
+		}
+		if err := os.WriteFile(args[4], []byte("end"), 0o600); err != nil {
+			os.Exit(1)
+		}
+		helperFprintln(os.Stdout, "started")
+	case "batch-record", "batch-fail":
+		if len(args) < 3 {
+			os.Exit(2)
+		}
+		file, err := os.OpenFile(args[1], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			os.Exit(2)
+		}
+		if _, err := file.WriteString(args[2] + ":" + strings.Join(args[3:], ",") + "\n"); err != nil {
+			_ = file.Close()
+			os.Exit(2)
+		}
+		if err := file.Close(); err != nil {
+			os.Exit(2)
+		}
+		if args[0] == "batch-fail" {
+			helperFprintln(os.Stderr, args[2])
+			os.Exit(7)
+		}
 	case "env":
 		helperFprintln(os.Stdout, os.Getenv(args[1]))
 	default:
@@ -154,18 +193,22 @@ func schedulerSet(paths ...string) map[string]struct{} {
 	return set
 }
 
-func schedulerHelperTask(t *testing.T, name string, matched, env []string, mode string, args ...string) PlannedTask {
+func schedulerHelperCommand(t *testing.T, mode string, args ...string) []string {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	argv := []string{exe, "-test.run=^TestHelperProcess$", "--", mode}
-	argv = append(argv, args...)
+	return append(argv, args...)
+}
+
+func schedulerHelperTask(t *testing.T, name string, matched, env []string, mode string, args ...string) PlannedTask {
+	t.Helper()
 	return PlannedTask{
 		Name:     name,
 		Env:      append([]string{"RUN_ON_STAGED_EXECUTE_HELPER=1"}, env...),
-		Commands: [][]string{argv},
+		Commands: [][]string{schedulerHelperCommand(t, mode, args...)},
 		Matched:  schedulerSet(matched...),
 	}
 }
@@ -319,6 +362,142 @@ func TestRunTasksConcurrentDisjointTasksOverlap(t *testing.T) {
 		if summary.Status != StatusPassed {
 			t.Fatalf("%s status = %q, want %q", summary.Name, summary.Status, StatusPassed)
 		}
+	}
+}
+
+func TestRunTasksOverlappingChainSerializesInDeclarationOrder(t *testing.T) {
+	dir := t.TempDir()
+	readyA := filepath.Join(dir, "ready-a")
+	releaseA := filepath.Join(dir, "release-a")
+	endA := filepath.Join(dir, "end-a")
+	startedB := filepath.Join(dir, "started-b")
+	endB := filepath.Join(dir, "end-b")
+	startedC := filepath.Join(dir, "started-c")
+	violationB := filepath.Join(dir, "violation-b")
+	violationC := filepath.Join(dir, "violation-c")
+	tasks := []PlannedTask{
+		schedulerHelperTask(t, "a", []string{"pair-a.go"}, nil, "ready-wait-end", readyA, releaseA, endA),
+		schedulerHelperTask(t, "b", []string{"pair-a.go", "pair-b.go"}, nil, "require-end-end", endA, violationB, startedB, endB),
+		schedulerHelperTask(t, "c", []string{"pair-b.go"}, nil, "require-end", endB, violationC, startedC),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := schedulerStart(ctx, tasks, 3, nil, nil)
+	schedulerWaitFile(t, readyA, 10*time.Second)
+	if schedulerWaitFileOrTimeout(startedB, 250*time.Millisecond) {
+		t.Fatal("task b started while overlapping task a was still running")
+	}
+	if schedulerWaitFileOrTimeout(startedC, 250*time.Millisecond) {
+		t.Fatal("task c started before overlapping task b completed")
+	}
+	schedulerWriteFile(t, releaseA)
+	result := schedulerAwait(t, done)
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	if schedulerFileExists(violationB) || schedulerFileExists(violationC) {
+		t.Fatal("overlapping chain observed a completion-order violation")
+	}
+	if !schedulerFileExists(startedB) || !schedulerFileExists(startedC) {
+		t.Fatal("overlapping chain tasks did not all start")
+	}
+	for _, summary := range result.summaries {
+		if summary.Status != StatusPassed {
+			t.Fatalf("%s status = %q, want %q", summary.Name, summary.Status, StatusPassed)
+		}
+	}
+}
+
+func TestRunTasksExecutesCommandsSequentiallyAndStopsAfterFailure(t *testing.T) {
+	t.Run("passing commands run in plan order", func(t *testing.T) {
+		task := PlannedTask{
+			Name: "ordered",
+			Env:  []string{"RUN_ON_STAGED_EXECUTE_HELPER=1"},
+			Commands: [][]string{
+				schedulerHelperCommand(t, "emit", "out", "one"),
+				schedulerHelperCommand(t, "emit", "out", "two"),
+				schedulerHelperCommand(t, "emit", "out", "three"),
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		summaries, err := runTasks(context.Background(), []PlannedTask{task}, 1, &stdout, &stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summaries[0].Status != StatusPassed {
+			t.Fatalf("status = %q, want %q", summaries[0].Status, StatusPassed)
+		}
+		if got, want := stdout.String(), "[ordered] one\n[ordered] two\n[ordered] three\n"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", stderr.String())
+		}
+	})
+
+	t.Run("first failure stops remaining commands", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "must-not-run")
+		task := PlannedTask{
+			Name: "stop",
+			Env:  []string{"RUN_ON_STAGED_EXECUTE_HELPER=1"},
+			Commands: [][]string{
+				schedulerHelperCommand(t, "emit", "out", "first"),
+				schedulerHelperCommand(t, "fail", "boom"),
+				schedulerHelperCommand(t, "mark", marker, "after"),
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		summaries, err := runTasks(context.Background(), []PlannedTask{task}, 1, &stdout, &stderr)
+		var taskErr *TaskError
+		if !errors.As(err, &taskErr) || taskErr.Name != "stop" || taskErr.Code != 7 {
+			t.Fatalf("error = %v, want TaskError for stop exit 7", err)
+		}
+		if summaries[0].Status != StatusFailed {
+			t.Fatalf("status = %q, want %q", summaries[0].Status, StatusFailed)
+		}
+		if got, want := stdout.String(), "[stop] first\n"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+		if got, want := stderr.String(), "[stop] boom\n"; got != want {
+			t.Fatalf("stderr = %q, want %q", got, want)
+		}
+		if schedulerFileExists(marker) {
+			t.Fatal("scheduler ran a command after the first failed command")
+		}
+	})
+}
+
+func TestRunTaskExecutesExpandedBatchesInPlanOrderAndStopsAtFirstFailure(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "batches.log")
+	task := PlannedTask{
+		Name: "batches",
+		Env:  []string{"RUN_ON_STAGED_EXECUTE_HELPER=1"},
+		Commands: [][]string{
+			schedulerHelperCommand(t, "batch-record", logPath, "batch-1", "a.go", "b.go"),
+			schedulerHelperCommand(t, "batch-record", logPath, "batch-2", "c.go"),
+			schedulerHelperCommand(t, "batch-fail", logPath, "batch-3", "d.go"),
+			schedulerHelperCommand(t, "batch-record", logPath, "batch-4", "e.go"),
+			schedulerHelperCommand(t, "batch-record", logPath, "command-5", "f.go"),
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	summaries, err := runTasks(context.Background(), []PlannedTask{task}, 1, &stdout, &stderr)
+	var taskErr *TaskError
+	if !errors.As(err, &taskErr) || taskErr.Name != "batches" || taskErr.Code != 7 {
+		t.Fatalf("error = %v, want TaskError for batches exit 7", err)
+	}
+	if summaries[0].Status != StatusFailed {
+		t.Fatalf("status = %q, want %q", summaries[0].Status, StatusFailed)
+	}
+	if got, want := stderr.String(), "[batches] batch-3\n"; got != want {
+		t.Fatalf("stderr = %q, want %q", got, want)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), "batch-1:a.go,b.go\nbatch-2:c.go\nbatch-3:d.go\n"; got != want {
+		t.Fatalf("batch execution log = %q, want %q", got, want)
 	}
 }
 

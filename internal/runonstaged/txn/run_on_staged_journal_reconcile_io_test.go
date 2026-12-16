@@ -9,6 +9,7 @@ package txn
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 type stubTempFile struct {
@@ -818,6 +820,91 @@ func TestRestoreBlobWithReportsPublicationStepFailures(t *testing.T) {
 		}
 		if got := readTestFile(t, root, "out.txt"); got != "postimage\n" {
 			t.Fatalf("published worktree = %q, want the full postimage", got)
+		}
+	})
+}
+
+func TestTransactionJournalSchema(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("new_journal_omits_patches", func(t *testing.T) {
+		_, repo := testRepo(t)
+		tx, err := Begin(ctx, repo, "journal-schema")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Close() })
+		data, err := os.ReadFile(tx.journalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte(`"patches"`)) {
+			t.Fatalf("new journal still contains patches: %s", data)
+		}
+		if bytes.Contains(data, []byte(`"parent_prepared"`)) {
+			t.Fatalf("real index transaction set parent_prepared: %s", data)
+		}
+	})
+
+	t.Run("handoff_keeps_parent_prepared_boolean", func(t *testing.T) {
+		journal := Journal{
+			SchemaVersion:  JournalSchemaVersion,
+			ID:             "handoff",
+			PID:            1,
+			Phase:          PhaseAwaitingPostCommit,
+			StartedAt:      time.Now().UTC(),
+			IndexRole:      IndexTemporaryCommit,
+			ParentPrepared: true,
+			Files:          []string{},
+		}
+		data, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(data, []byte(`"parent_prepared":true`)) {
+			t.Fatalf("handoff journal lost parent_prepared: %s", data)
+		}
+		if bytes.Contains(data, []byte(`"patches"`)) {
+			t.Fatalf("handoff journal contains patches: %s", data)
+		}
+	})
+
+	t.Run("rejects_unsupported_index_roles_but_accepts_valid_roles", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, role := range []string{IndexReal, IndexAlternateStandalone, IndexTemporaryCommit} {
+			path := filepath.Join(dir, role+".json")
+			journal := Journal{
+				SchemaVersion: JournalSchemaVersion,
+				ID:            "role-schema",
+				PID:           1,
+				Phase:         PhaseCommitted,
+				StartedAt:     time.Now().UTC(),
+				IndexRole:     role,
+			}
+			if err := persistJournal(path, journal); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readJournal(path); err != nil {
+				t.Fatalf("readJournal(%q) = %v, want nil", role, err)
+			}
+		}
+		for _, role := range []string{"", "parent_prepared", "not-a-role"} {
+			path := filepath.Join(dir, "invalid-"+role+".json")
+			journal := Journal{
+				SchemaVersion: JournalSchemaVersion,
+				ID:            "role-schema",
+				PID:           1,
+				Phase:         PhaseCommitted,
+				StartedAt:     time.Now().UTC(),
+				IndexRole:     role,
+			}
+			if err := persistJournal(path, journal); err != nil {
+				t.Fatal(err)
+			}
+			_, err := readJournal(path)
+			if !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "index_role") {
+				t.Fatalf("readJournal(%q) = %v, want index_role refusal", role, err)
+			}
 		}
 	})
 }

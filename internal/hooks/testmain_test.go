@@ -5,13 +5,13 @@ import (
 	"os"
 	"testing"
 
-	"github.com/outelier/outgit/internal/testgit"
+	"github.com/outelier/outflow/internal/testgit"
 )
 
 // runOnStagedMarkerEnv names the file the direct Run on Staged helper entry
 // writes its scoped marker to. The fixture re-executes this compiled test
 // binary so the direct child is a real executable on every platform.
-const runOnStagedMarkerEnv = "OUTGIT_HELPER_RUN_ON_STAGED_MARKER"
+const runOnStagedMarkerEnv = "OUTFLOW_HELPER_RUN_ON_STAGED_MARKER"
 
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == RunOnStagedCommand {
@@ -33,7 +33,7 @@ func recordRunOnStagedMarker() error {
 	if path == "" {
 		return fmt.Errorf("missing %s", runOnStagedMarkerEnv)
 	}
-	value, ok := os.LookupEnv("OUTGIT_INTERNAL_PRE_COMMIT")
+	value, ok := os.LookupEnv("OUTFLOW_INTERNAL_PRE_COMMIT")
 	if !ok {
 		value = "<unset>"
 	}

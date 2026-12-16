@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/outelier/core/cli"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/config"
 )
 
 func TestNativeHookDispatchMapsPOSIXSignalStatus(t *testing.T) {

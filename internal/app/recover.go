@@ -7,7 +7,7 @@ import (
 
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/recover"
+	"github.com/outelier/outflow/internal/recover"
 )
 
 func runRecovery(ctx context.Context, inv cli.Invocation) error {

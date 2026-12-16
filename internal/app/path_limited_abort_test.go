@@ -13,16 +13,109 @@ import (
 	"github.com/outelier/core/cli"
 )
 
-func TestRecoverAfterCommitMessageHookRejectsPathLimitedCommit(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "outgit")
+func TestRecoverRefusesSuccessfulPathLimitedCommitWithBypassedCleanup(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "outflow")
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	if out, err := pathLimitedCommand(t, "", "go", "build", "-o", binary, "../../cmd/outgit"); err != nil {
-		t.Fatalf("build outgit: %v\n%s", err, out)
+	if out, err := pathLimitedCommand(t, "", "go", "build", "-o", binary, "../../cmd/outflow"); err != nil {
+		t.Fatalf("build outflow: %v\n%s", err, out)
+	}
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "0")
+	t.Setenv("GIT_INDEX_FILE", "")
+	if err := os.Unsetenv("GIT_INDEX_FILE"); err != nil {
+		t.Fatal(err)
 	}
 
-	t.Setenv("OUTGIT_SKIP_HOOKS", "0")
+	root := initRepository(t)
+	run := func(want int, program string, args ...string) []byte {
+		t.Helper()
+		result, err := pathLimitedCommand(t, root, program, args...)
+		if err == nil && want == 0 {
+			return result
+		}
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == want {
+			return result
+		}
+		t.Fatalf("%s %v: want exit %d, got %v\n%s", program, args, want, err, result)
+		return nil
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	postPath := filepath.Join(root, ".git", "hooks", "post-commit")
+	writeConfig(t, root, fmt.Sprintf(`version: 1
+hooks:
+  pre-commit:
+    - [outflow, run-on-staged]
+  commit-msg: [%s]
+run-on-staged:
+  tasks:
+    - name: format
+      include: ["*.txt"]
+      commands: [%s]
+`, pathLimitedHelperCommand(t, "hide", postPath), pathLimitedHelperCommand(t, "format", "{files}")))
+	run(0, "git", "config", "user.name", "Fixture")
+	run(0, "git", "config", "user.email", "fixture@example.test")
+	run(0, "git", "config", "commit.gpgSign", "false")
+	writeRepoFile(t, root, "a.txt", "base\n")
+	run(0, "git", "add", "a.txt")
+	run(0, "git", "commit", "-m", "base")
+	run(0, binary, "hooks", "install", "pre-commit", "commit-msg")
+	if _, err := os.Stat(postPath); err != nil {
+		t.Fatalf("cleanup post-commit wrapper was not installed: %v", err)
+	}
+
+	writeRepoFile(t, root, "a.txt", "unformatted\n")
+	run(0, "git", "add", "a.txt")
+	output := run(0, "git", "commit", "-m", "limited", "--", "a.txt")
+	if got := string(run(0, "git", "show", "HEAD:a.txt")); got != "formatted\n" {
+		t.Fatalf("committed a.txt = %q, want the verified path-limited tree (commit output %s)", got, output)
+	}
+	if err := os.Rename(postPath+".hidden", postPath); err != nil {
+		t.Fatalf("restore bypassed post-commit wrapper: %v", err)
+	}
+	journal := repositoryGitPath(t, root, ".outflow/run-on-staged/journal.json")
+	evidence := read(journal)
+	if bytes.Contains(evidence, []byte(`"post_commit_index"`)) || bytes.Contains(evidence, []byte(`"post_commit_head"`)) {
+		t.Fatalf("journal unexpectedly recorded a destination: %s", evidence)
+	}
+	index := repositoryGitPath(t, root, "index")
+	indexBefore := read(index)
+	work := filepath.Join(root, "a.txt")
+	workBefore := read(work)
+
+	for _, dryRun := range []bool{false, true} {
+		args := []string{"run-on-staged", "recover", "--json"}
+		if dryRun {
+			args = []string{"run-on-staged", "recover", "--dry-run", "--json"}
+		}
+		run(3, binary, args...)
+		if !bytes.Equal(read(journal), evidence) {
+			t.Fatalf("recovery (dry-run=%t) changed journal evidence", dryRun)
+		}
+		if !bytes.Equal(read(index), indexBefore) || !bytes.Equal(read(work), workBefore) {
+			t.Fatalf("recovery (dry-run=%t) guessed a destination and mutated the index or worktree", dryRun)
+		}
+	}
+}
+
+func TestRecoverAfterCommitMessageHookRejectsPathLimitedCommit(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "outflow")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	if out, err := pathLimitedCommand(t, "", "go", "build", "-o", binary, "../../cmd/outflow"); err != nil {
+		t.Fatalf("build outflow: %v\n%s", err, out)
+	}
+
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "0")
 	t.Setenv("PATH", filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, alternate := range []bool{false, true} {
 		name := "ordinary"
@@ -77,7 +170,7 @@ func TestRecoverAfterCommitMessageHookRejectsPathLimitedCommit(t *testing.T) {
 			writeConfig(t, root, fmt.Sprintf(`version: 1
 hooks:
   pre-commit:
-    - [outgit, run-on-staged]
+    - [outflow, run-on-staged]
     - %s
   commit-msg: [%s]
   post-commit: [%s]
@@ -103,7 +196,7 @@ run-on-staged:
 			if observations := readObservations(observationPath); len(observations) != 0 {
 				t.Fatalf("post-commit user command ran for an aborted commit: %#v", observations)
 			}
-			journal := filepath.Join(root, ".git", "outgit", "run-on-staged", "journal.json")
+			journal := repositoryGitPath(t, root, ".outflow/run-on-staged/journal.json")
 			evidence := read(journal)
 			out = run(0, binary, "run-on-staged", "recover", "--dry-run", "--json")
 			if !bytes.Contains(out, []byte(`"state":"restored"`)) || !bytes.Equal(read(journal), evidence) || string(read(work)) != "formatted\n" {

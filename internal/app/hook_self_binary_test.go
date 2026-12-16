@@ -10,12 +10,12 @@ import (
 	"testing"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/hooks"
+	"github.com/outelier/outflow/internal/hooks"
 )
 
 const selfBinaryConfig = `version: 1
 hooks:
-  pre-commit: [[outgit, run-on-staged]]
+  pre-commit: [[outflow, run-on-staged]]
 run-on-staged:
   tasks:
     - name: format
@@ -24,8 +24,8 @@ run-on-staged:
 `
 
 // TestInstalledHookUsesRunningBinaryRegardlessOfPath proves an installed
-// pre-commit wrapper keeps literal `outgit` commands on the binary that the
-// wrapper already started. Neither a decoy nor a missing `outgit` on PATH may
+// pre-commit wrapper keeps literal `outflow` commands on the binary that the
+// wrapper already started. Neither a decoy nor a missing `outflow` on PATH may
 // change which executable runs, while a normal command still resolves through
 // PATH.
 func TestInstalledHookUsesRunningBinaryRegardlessOfPath(t *testing.T) {
@@ -35,14 +35,14 @@ func TestInstalledHookUsesRunningBinaryRegardlessOfPath(t *testing.T) {
 	clearGitEnvironment(t)
 	binary := buildSelfBinary(t)
 
-	t.Run("decoy outgit on PATH is ignored", func(t *testing.T) {
+	t.Run("decoy outflow on PATH is ignored", func(t *testing.T) {
 		root := selfBinaryRepository(t, binary)
 		decoyDir := t.TempDir()
 		decoyLog := filepath.Join(t.TempDir(), "decoy.log")
-		writeExecutable(t, filepath.Join(decoyDir, "outgit"), "#!/bin/sh\nprintf 'decoy\\n' >> \"$OUTGIT_DECOY_LOG\"\nexit 0\n")
+		writeExecutable(t, filepath.Join(decoyDir, "outflow"), "#!/bin/sh\nprintf 'decoy\\n' >> \"$OUTFLOW_DECOY_LOG\"\nexit 0\n")
 		path := decoyDir + string(os.PathListSeparator) + hookPath(false)
 
-		commitWithHooks(t, root, path, "OUTGIT_DECOY_LOG="+decoyLog)
+		commitWithHooks(t, root, path, "OUTFLOW_DECOY_LOG="+decoyLog)
 
 		assertFormattedCommit(t, root)
 		if _, err := os.Stat(decoyLog); !os.IsNotExist(err) {
@@ -51,11 +51,11 @@ func TestInstalledHookUsesRunningBinaryRegardlessOfPath(t *testing.T) {
 		}
 	})
 
-	t.Run("absent outgit on PATH still runs", func(t *testing.T) {
+	t.Run("absent outflow on PATH still runs", func(t *testing.T) {
 		root := selfBinaryRepository(t, binary)
 		path := hookPath(true)
-		if binary := containsExecutable(path, "outgit"); binary != "" {
-			t.Fatalf("test PATH unexpectedly contains outgit at %q: %q", binary, path)
+		if binary := containsExecutable(path, "outflow"); binary != "" {
+			t.Fatalf("test PATH unexpectedly contains outflow at %q: %q", binary, path)
 		}
 
 		commitWithHooks(t, root, path)
@@ -67,18 +67,18 @@ func TestInstalledHookUsesRunningBinaryRegardlessOfPath(t *testing.T) {
 		root := selfBinaryRepository(t, binary)
 		decoyDir := t.TempDir()
 		decoyLog := filepath.Join(t.TempDir(), "decoy.log")
-		writeExecutable(t, filepath.Join(decoyDir, "outgit"), "#!/bin/sh\nprintf 'decoy\\n' >> \"$OUTGIT_DECOY_LOG\"\nexit 0\n")
+		writeExecutable(t, filepath.Join(decoyDir, "outflow"), "#!/bin/sh\nprintf 'decoy\\n' >> \"$OUTFLOW_DECOY_LOG\"\nexit 0\n")
 
 		cmd := exec.CommandContext(t.Context(), binary, "--cwd", root, "hooks", "run", "pre-commit")
 		cmd.Env = append(os.Environ(),
 			"PATH="+decoyDir+string(os.PathListSeparator)+hookPath(false),
-			"OUTGIT_DECOY_LOG="+decoyLog,
+			"OUTFLOW_DECOY_LOG="+decoyLog,
 		)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("manual hooks run: %v\n%s", err, output)
 		}
 		if _, err := os.Stat(decoyLog); err != nil {
-			t.Fatalf("manual hooks run did not resolve outgit through PATH: %v", err)
+			t.Fatalf("manual hooks run did not resolve outflow through PATH: %v", err)
 		}
 		if got := readRepoFile(t, root, "a.txt"); got != "changed\n" {
 			t.Fatalf("manual hooks run formatted through an unexpected executable: %q", got)
@@ -88,8 +88,8 @@ func TestInstalledHookUsesRunningBinaryRegardlessOfPath(t *testing.T) {
 
 func clearGitEnvironment(t *testing.T) {
 	t.Helper()
-	t.Setenv("OUTGIT_SKIP_HOOKS", "")
-	t.Setenv("OUTGIT_DECOY_LOG", "")
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "")
+	t.Setenv("OUTFLOW_DECOY_LOG", "")
 	t.Setenv("GIT_INDEX_FILE", "")
 	if err := os.Unsetenv("GIT_INDEX_FILE"); err != nil {
 		t.Fatal(err)
@@ -98,13 +98,13 @@ func clearGitEnvironment(t *testing.T) {
 
 func buildSelfBinary(t *testing.T) string {
 	t.Helper()
-	binary := filepath.Join(t.TempDir(), "outgit")
+	binary := filepath.Join(t.TempDir(), "outflow")
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	output, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "../../cmd/outgit").CombinedOutput()
+	output, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "../../cmd/outflow").CombinedOutput()
 	if err != nil {
-		t.Fatalf("build outgit: %v\n%s", err, output)
+		t.Fatalf("build outflow: %v\n%s", err, output)
 	}
 	return binary
 }
@@ -135,14 +135,14 @@ func selfBinaryRepository(t *testing.T, binary string) string {
 }
 
 // hookPath returns the inherited PATH with an optional filter that removes
-// every directory that would resolve the outgit name.
-func hookPath(withoutOutgit bool) string {
+// every directory that would resolve the outflow name.
+func hookPath(withoutOutflow bool) string {
 	var parts []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if dir == "" {
 			continue
 		}
-		if withoutOutgit && findOnPath(dir, "outgit") != "" {
+		if withoutOutflow && findOnPath(dir, "outflow") != "" {
 			continue
 		}
 		parts = append(parts, dir)

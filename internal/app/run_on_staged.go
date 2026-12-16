@@ -12,10 +12,10 @@ import (
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/lockx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/hooks"
-	"github.com/outelier/outgit/internal/runonstaged"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/hooks"
+	"github.com/outelier/outflow/internal/runonstaged"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 type runOnStagedOptions struct {
@@ -41,6 +41,9 @@ func (a *App) runOnStaged(ctx context.Context, inv cli.Invocation) error {
 		}
 		if !inv.DryRun {
 			if err := requirePathLimitedHooks(ctx, repository); err != nil {
+				if errors.Is(err, lockx.ErrHeld) {
+					return err
+				}
 				return &cli.RecoveryError{Err: err}
 			}
 		}
@@ -157,7 +160,10 @@ func runOnStagedRunError(err error) error {
 	if errors.Is(err, runonstaged.ErrInvalidPlan) {
 		return &cli.UsageError{Err: errors.New("invalid run-on-staged plan")}
 	}
-	if errors.Is(err, txn.ErrRecoveryRequired) || errors.Is(err, lockx.ErrHeld) {
+	if errors.Is(err, lockx.ErrHeld) {
+		return err
+	}
+	if errors.Is(err, txn.ErrRecoveryRequired) {
 		return &cli.RecoveryError{Err: err}
 	}
 	return err

@@ -34,7 +34,7 @@ func (t *Transaction) objectsDir() string {
 var privateGitOptions = []string{
 	// Git can flush its writable temporary before publishing the read-only object.
 	"-c", "core.fsync=loose-object", "-c", "core.fsyncMethod=fsync",
-	// Outgit's private object paths can exceed the Git for Windows default limit.
+	// Outflow's private object paths can exceed the Git for Windows default limit.
 	"-c", "core.longpaths=true",
 }
 

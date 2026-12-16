@@ -5,9 +5,11 @@ package txn
 // never modify a redirect target, a stranded transaction, or a Git lock.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,11 +20,11 @@ import (
 func metadataRoots(t *testing.T, repo gitx.Repository) (string, string) {
 	t.Helper()
 	ctx := context.Background()
-	lockPath, err := gitPath(ctx, repo, "outgit/run-on-staged/lock")
+	lockPath, err := gitPath(ctx, repo, ".outflow/run-on-staged/.lock")
 	if err != nil {
 		t.Fatal(err)
 	}
-	txnPath, err := gitPath(ctx, repo, "outgit/run-on-staged/txn/probe")
+	txnPath, err := gitPath(ctx, repo, ".outflow/run-on-staged/txn/probe")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,16 +54,16 @@ func TestBeginRefusesRunOnStagedSymlinkWithoutMutation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Remove(runOnStagedRoot) })
 
-	if _, err := Begin(context.Background(), repo, "redirected-outgit"); !errors.Is(err, ErrRecoveryRequired) {
-		t.Fatalf("Begin through an outgit symlink = %v, want ErrRecoveryRequired", err)
+	if _, err := Begin(context.Background(), repo, "redirected-outflow"); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("Begin through an outflow symlink = %v, want ErrRecoveryRequired", err)
 	}
 
 	info, err := os.Lstat(runOnStagedRoot)
 	if err != nil {
-		t.Fatalf("outgit symlink was removed: %v", err)
+		t.Fatalf("outflow symlink was removed: %v", err)
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
-		t.Fatal("outgit symlink was replaced")
+		t.Fatal("outflow symlink was replaced")
 	}
 	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "foreign bytes\n" {
 		t.Fatalf("redirect target bytes = %q, %v; want unchanged", got, err)
@@ -113,7 +115,7 @@ func TestBeginRefusesTxnSymlinkWithoutMutation(t *testing.T) {
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 1 {
 		t.Fatalf("redirect target entries = %v, %v; want only the sentinel", entries, err)
 	}
-	journal, err := gitPath(context.Background(), repo, "outgit/run-on-staged/journal.json")
+	journal, err := gitPath(context.Background(), repo, ".outflow/run-on-staged/journal.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +151,7 @@ func TestBeginRefusesStrandedTransactionWithDifferentRunID(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(txnRoot, "fresh-run")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fresh transaction directory was created: %v", err)
 	}
-	journal, err := gitPath(context.Background(), repo, "outgit/run-on-staged/journal.json")
+	journal, err := gitPath(context.Background(), repo, ".outflow/run-on-staged/journal.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +159,7 @@ func TestBeginRefusesStrandedTransactionWithDifferentRunID(t *testing.T) {
 		t.Fatalf("journal was written for a stranded transaction: %v", err)
 	}
 	if _, err := os.Lstat(runOnStagedRoot); err != nil {
-		t.Fatalf("physical outgit directory changed: %v", err)
+		t.Fatalf("physical outflow directory changed: %v", err)
 	}
 }
 
@@ -170,7 +172,7 @@ func TestBeginRefusesNonDirectoryMetadata(t *testing.T) {
 	}
 
 	if _, err := Begin(context.Background(), repo, "blocked-metadata"); !errors.Is(err, ErrRecoveryRequired) {
-		t.Fatalf("Begin with a non-directory outgit = %v, want ErrRecoveryRequired", err)
+		t.Fatalf("Begin with a non-directory outflow = %v, want ErrRecoveryRequired", err)
 	}
 	if got, err := os.ReadFile(runOnStagedRoot); err != nil || string(got) != "not a directory\n" {
 		t.Fatalf("metadata bytes = %q, %v; want unchanged", got, err)
@@ -193,15 +195,239 @@ func TestAdmitMetadataLayoutAllowsPhysicalGitDirAlias(t *testing.T) {
 	if err := os.Symlink(repo.GitDir, alias); err != nil {
 		t.Fatal(err)
 	}
-	runOnStagedRoot := filepath.Join(repo.GitDir, "outgit", "run-on-staged")
+	runOnStagedRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
 	if err := os.MkdirAll(runOnStagedRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	aliased := repo
 	aliased.GitDir = alias
-	if err := admitMetadataLayout(aliased, runOnStagedRoot, filepath.Join(alias, "outgit", "run-on-staged")); err != nil {
+	if err := admitMetadataLayout(aliased, runOnStagedRoot, filepath.Join(alias, ".outflow", "run-on-staged")); err != nil {
 		t.Fatalf("admitMetadataLayout(physical GitDir alias) = %v, want nil", err)
 	}
+}
+
+func runMetadataGit(t *testing.T, dir string, argv ...string) {
+	t.Helper()
+	args := append([]string{"-C", dir}, argv...)
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Env = seedEnvironment()
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", argv, err, output)
+	}
+}
+
+func requireNoPath(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s exists, want absent: %v", path, err)
+	}
+}
+
+func TestTransactionMetadataLocations(t *testing.T) {
+	parallelLeaseTest(t)
+	ctx := context.Background()
+
+	t.Run("begin_and_recover_use_per_worktree_outflow", func(t *testing.T) {
+		root, repo := testRepo(t)
+		writeTestFile(t, root, "a.txt", "a\n")
+		stage(t, repo, "a.txt")
+		tx, err := Begin(ctx, repo, "metadata-locations")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Close(); err != nil {
+			t.Fatal(err)
+		}
+		runRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
+		journal := filepath.Join(runRoot, "journal.json")
+		dir := filepath.Join(runRoot, "txn", "metadata-locations")
+		if tx.journalPath != journal || tx.Dir != dir || tx.backupPath != filepath.Join(dir, "index.backup") {
+			t.Fatalf("transaction paths = %q %q %q, want .outflow layout", tx.journalPath, tx.Dir, tx.backupPath)
+		}
+		if _, err := os.Lstat(filepath.Join(runRoot, ".lock")); err != nil {
+			t.Fatalf("transaction lock missing: %v", err)
+		}
+		requireNoPath(t, filepath.Join(repo.GitDir, "outflow"))
+
+		got, err := Recover(ctx, repo, true)
+		if err != nil || got.State != "restored" || got.Journal != journal {
+			t.Fatalf("dry recovery = %+v, %v; want restored at %q", got, err, journal)
+		}
+		if _, err := os.Lstat(journal); err != nil {
+			t.Fatalf("dry recovery changed the journal: %v", err)
+		}
+		got, err = Recover(ctx, repo, false)
+		if err != nil || got.State != "restored" || got.Journal != journal {
+			t.Fatalf("real recovery = %+v, %v; want restored at %q", got, err, journal)
+		}
+		requireNoPath(t, journal)
+		requireNoPath(t, dir)
+	})
+
+	t.Run("linked_worktree_uses_distinct_per_worktree_outflow", func(t *testing.T) {
+		mainRoot, mainRepo := testRepo(t)
+		writeTestFile(t, mainRoot, "a.txt", "base\n")
+		stage(t, mainRepo, "a.txt")
+		runGit(t, mainRepo, "commit", "-m", "base")
+		linkedRoot := filepath.Join(t.TempDir(), "linked")
+		runMetadataGit(t, mainRoot, "worktree", "add", "--quiet", "-b", "linked-branch", linkedRoot)
+		linkedRepo, err := gitx.Discover(ctx, linkedRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sameFileOrPath(linkedRepo.GitDir, mainRepo.GitDir) {
+			t.Fatalf("linked worktree shares GitDir %q", linkedRepo.GitDir)
+		}
+		writeTestFile(t, linkedRoot, "a.txt", "linked\n")
+		stage(t, linkedRepo, "a.txt")
+		tx, err := Begin(ctx, linkedRepo, "linked-transaction")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Close(); err != nil {
+			t.Fatal(err)
+		}
+		runRoot := filepath.Join(linkedRepo.GitDir, ".outflow", "run-on-staged")
+		journal := filepath.Join(runRoot, "journal.json")
+		if tx.journalPath != journal {
+			t.Fatalf("linked journal = %q, want %q", tx.journalPath, journal)
+		}
+		if _, err := os.Lstat(filepath.Join(runRoot, ".lock")); err != nil {
+			t.Fatalf("linked transaction lock missing: %v", err)
+		}
+		requireNoPath(t, filepath.Join(mainRepo.GitDir, ".outflow", "run-on-staged", "journal.json"))
+
+		got, err := Recover(ctx, linkedRepo, true)
+		if err != nil || got.State != "restored" || got.Journal != journal {
+			t.Fatalf("linked dry recovery = %+v, %v; want restored at %q", got, err, journal)
+		}
+		before := fileBytes(t, journal)
+		err = PostCommit(ctx, linkedRepo, "", postCommitAllow)
+		if !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "not a verified path-limited handoff") {
+			t.Fatalf("PostCommit linked lookup = %v, want refusal from the linked journal", err)
+		}
+		if !bytes.Equal(before, fileBytes(t, journal)) {
+			t.Fatal("PostCommit lookup changed the linked journal")
+		}
+		got, err = Recover(ctx, linkedRepo, false)
+		if err != nil || got.State != "restored" || got.Journal != journal {
+			t.Fatalf("linked real recovery = %+v, %v; want restored at %q", got, err, journal)
+		}
+		requireNoPath(t, journal)
+		requireNoPath(t, filepath.Join(mainRepo.GitDir, ".outflow"))
+	})
+
+	t.Run("begin_refuses_existing_journal_and_preserves_it", func(t *testing.T) {
+		_, repo := testRepo(t)
+		runRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
+		journal := filepath.Join(runRoot, "journal.json")
+		if err := os.MkdirAll(runRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		evidence := []byte("existing journal\n")
+		if err := os.WriteFile(journal, evidence, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Begin(ctx, repo, "blocked-journal"); !errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("Begin with existing journal = %v, want ErrRecoveryRequired", err)
+		}
+		if got := fileBytes(t, journal); !bytes.Equal(got, evidence) {
+			t.Fatalf("journal = %q, want unchanged", got)
+		}
+	})
+
+	t.Run("begin_and_recover_refuse_stranded_transaction_and_preserve_it", func(t *testing.T) {
+		_, repo := testRepo(t)
+		txnRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged", "txn")
+		stranded := filepath.Join(txnRoot, "stranded-run")
+		if err := os.MkdirAll(stranded, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		backup := filepath.Join(stranded, "index.backup")
+		evidence := []byte("stranded evidence\n")
+		if err := os.WriteFile(backup, evidence, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Begin(ctx, repo, "fresh-run"); !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "stranded entries") {
+			t.Fatalf("Begin with stranded transaction = %v, want stranded refusal", err)
+		}
+		for _, dry := range []bool{true, false} {
+			got, err := Recover(ctx, repo, dry)
+			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "stranded entries") {
+				t.Fatalf("Recover(dry=%t) with stranded transaction = %+v, %v", dry, got, err)
+			}
+		}
+		if got := fileBytes(t, backup); !bytes.Equal(got, evidence) {
+			t.Fatalf("stranded backup = %q, want unchanged", got)
+		}
+	})
+
+	t.Run("empty_txn_directory_is_not_stranded", func(t *testing.T) {
+		_, repo := testRepo(t)
+		txnRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged", "txn")
+		if err := os.MkdirAll(txnRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Recover(ctx, repo, true)
+		if err != nil || got.State != "none" || got.Journal != "" {
+			t.Fatalf("Recover with empty txn = %+v, %v; want none", got, err)
+		}
+		requireNoPath(t, filepath.Join(repo.GitDir, ".outflow", "run-on-staged", ".lock"))
+		tx, err := Begin(ctx, repo, "after-empty-txn")
+		if err != nil {
+			t.Fatalf("Begin after empty txn = %v", err)
+		}
+		if err := tx.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Recover(ctx, repo, false); err != nil || got.State != "restored" {
+			t.Fatalf("Recover after Begin = %+v, %v", got, err)
+		}
+	})
+
+	t.Run("refuses_unsafe_metadata_paths", func(t *testing.T) {
+		requireSymlinks(t)
+		_, repo := testRepo(t)
+		outflowDir := filepath.Join(repo.GitDir, ".outflow")
+		if err := os.MkdirAll(outflowDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runRoot := filepath.Join(outflowDir, "run-on-staged")
+		target := filepath.Join(t.TempDir(), "redirected")
+		if err := os.MkdirAll(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, runRoot); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(runRoot) })
+		if _, err := Begin(ctx, repo, "redirected-outflow"); !errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("Begin through .outflow symlink = %v, want ErrRecoveryRequired", err)
+		}
+		if _, err := Recover(ctx, repo, true); !errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("Recover through .outflow symlink = %v, want ErrRecoveryRequired", err)
+		}
+		info, err := os.Lstat(runRoot)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("outflow symlink was changed: %v, %v", info, err)
+		}
+
+		_, repo = testRepo(t)
+		journalDir := filepath.Join(repo.GitDir, ".outflow", "run-on-staged", "journal.json")
+		if err := os.MkdirAll(journalDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, dry := range []bool{true, false} {
+			got, err := Recover(ctx, repo, dry)
+			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+				t.Fatalf("Recover(dry=%t) with non-regular journal = %+v, %v", dry, got, err)
+			}
+		}
+		info, err = os.Lstat(journalDir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("non-regular journal was changed: %v, %v", info, err)
+		}
+	})
 }
 
 func TestObserveTasksRefusesInTreeParentRedirect(t *testing.T) {

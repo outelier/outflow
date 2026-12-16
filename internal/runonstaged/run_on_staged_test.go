@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 const helperEnabled = "GO_WANT_RUN_ON_STAGED_HELPER"
@@ -68,6 +68,58 @@ func TestRunOnStagedHelperProcess(t *testing.T) {
 			}
 		}
 		os.Exit(7)
+	case "side-effects", "side-effects-fail":
+		content := "formatted\n"
+		if os.Getenv("RUN_ON_STAGED_HELPER_MODE") == "side-effects-fail" {
+			content = "corrupt output\n"
+		}
+		for _, name := range files {
+			if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+				os.Exit(2)
+			}
+		}
+		unmatched := os.Getenv("RUN_ON_STAGED_HELPER_UNMATCHED")
+		if unmatched == "" {
+			unmatched = "b.txt"
+		}
+		if err := os.WriteFile(unmatched, []byte("task unmatched edit\n"), 0o644); err != nil {
+			os.Exit(2)
+		}
+		untracked := os.Getenv("RUN_ON_STAGED_HELPER_UNTRACKED")
+		if untracked == "" {
+			untracked = "untracked.txt"
+		}
+		if err := os.WriteFile(untracked, []byte("task untracked\n"), 0o644); err != nil {
+			os.Exit(2)
+		}
+		if os.Getenv("RUN_ON_STAGED_HELPER_MODE") == "side-effects-fail" {
+			os.Exit(7)
+		}
+	case "replace-dir":
+		for _, name := range files {
+			if err := os.Remove(name); err != nil {
+				os.Exit(2)
+			}
+			if err := os.Mkdir(name, 0o755); err != nil {
+				os.Exit(2)
+			}
+			if err := os.WriteFile(filepath.Join(name, "child.txt"), []byte("child\n"), 0o644); err != nil {
+				os.Exit(2)
+			}
+		}
+	case "replace-symlink":
+		target := os.Getenv("RUN_ON_STAGED_HELPER_TARGET")
+		if target == "" {
+			os.Exit(2)
+		}
+		for _, name := range files {
+			if err := os.Remove(name); err != nil {
+				os.Exit(2)
+			}
+			if err := os.Symlink(target, name); err != nil {
+				os.Exit(2)
+			}
+		}
 	case "mark":
 		helperWriteMarker()
 	case "sleep":
@@ -111,7 +163,7 @@ func helperConfig(mode string, include []string, extraEnv map[string]string) con
 			Tasks: []config.RunOnStagedTask{{
 				Name:     "helper",
 				Include:  include,
-				Env:      env,
+				Env:      testEnv(env),
 				Commands: [][]string{{os.Args[0], "-test.run=TestRunOnStagedHelperProcess", "--", "{files}"}},
 			}},
 		},
@@ -213,7 +265,7 @@ func mustNotExist(t *testing.T, path string) {
 
 func transactionEntries(t *testing.T, repo gitx.Repository) []string {
 	t.Helper()
-	base := gitPathOf(t, repo, "outgit/run-on-staged/txn")
+	base := gitPathOf(t, repo, ".outflow/run-on-staged/txn")
 	entries, err := os.ReadDir(base)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -241,9 +293,9 @@ func TestRunEmptyAndDryRunAcquireNoLease(t *testing.T) {
 		if len(summary.Files) != 0 || len(summary.Tasks) != 0 || len(summary.Restaged) != 0 || summary.RolledBack {
 			t.Fatalf("empty summary = %#v", summary)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/lock"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/txn"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/.lock"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/txn"))
 	})
 
 	t.Run("dry_run", func(t *testing.T) {
@@ -271,9 +323,9 @@ func TestRunEmptyAndDryRunAcquireNoLease(t *testing.T) {
 		if got := readStagedFile(t, root, "a.txt"); got != "a\n" {
 			t.Fatalf("worktree changed: %q", got)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/lock"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/txn"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/.lock"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/txn"))
 	})
 }
 
@@ -309,7 +361,7 @@ func TestRunRestagesFormattedOutputAndPreservesUnstagedHunk(t *testing.T) {
 	if got := stablePatchID(t, root, identityDiff(t, repo, "a.txt")); got != originalPatchID {
 		t.Fatalf("unstaged patch ID = %q, want %q", got, originalPatchID)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if entries := transactionEntries(t, repo); len(entries) != 0 {
 		t.Fatalf("transaction directories remain: %v", entries)
 	}
@@ -338,7 +390,7 @@ func TestRunFailedTaskRestoresBytesAndCleansUp(t *testing.T) {
 	if got := readStagedFile(t, root, "a.txt"); got != "base\n" {
 		t.Fatalf("worktree = %q, want original bytes", got)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if entries := transactionEntries(t, repo); len(entries) != 0 {
 		t.Fatalf("transaction directories remain: %v", entries)
 	}
@@ -366,7 +418,7 @@ func TestRunRestoreConflictRollsBackAndCleansUp(t *testing.T) {
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("conflict changed the index: %v", err)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if entries := transactionEntries(t, repo); len(entries) != 0 {
 		t.Fatalf("transaction directories remain: %v", entries)
 	}
@@ -394,6 +446,27 @@ func TestRunReportsModeOnlyRestage(t *testing.T) {
 	}
 	if got := string(runGit(t, repo, "ls-files", "--stage", "--", "a.txt")); got != "100755 "+before+" 0\ta.txt\n" {
 		t.Fatalf("unexpected index entry: %q", got)
+	}
+}
+
+func TestRunEmptyEffectiveIndexUsesDefault(t *testing.T) {
+	root, repo := runOnStagedRepository(t)
+	writeStagedFile(t, root, "a.txt", "original\n")
+	stagePaths(t, repo, "a.txt")
+	t.Setenv("GIT_INDEX_FILE", "")
+	discovered, err := gitx.Discover(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := Run(context.Background(), discovered, helperConfig("format", []string{"a.txt"}, nil), helperRunOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(summary.Restaged, []string{"a.txt"}) {
+		t.Fatalf("Restaged = %q, want [a.txt]", summary.Restaged)
+	}
+	if got := indexContentAt(t, repo, repo.IndexPath, "a.txt"); got != "formatted original\n" {
+		t.Fatalf("default index content = %q", got)
 	}
 }
 
@@ -430,7 +503,7 @@ func TestRunAlternateIndexTransaction(t *testing.T) {
 	if got := indexOIDAt(t, repo, repo.IndexPath, "alt.txt"); got != "" {
 		t.Fatalf("default index gained alt.txt: %q", got)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 }
 
 func TestRunRestagesOnlyMatchedPaths(t *testing.T) {
@@ -462,6 +535,165 @@ func TestRunRestagesOnlyMatchedPaths(t *testing.T) {
 	}
 }
 
+func TestRunUnmatchedSideEffectsAreNotRestagedOrRolledBack(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		name := "success"
+		if fail {
+			name = "verified_rollback"
+		}
+		t.Run(name, func(t *testing.T) {
+			root, repo := runOnStagedRepository(t)
+			writeStagedFile(t, root, "a.txt", "alpha\n")
+			writeStagedFile(t, root, "b.txt", "beta\n")
+			stagePaths(t, repo, "a.txt", "b.txt")
+			aBefore := indexOIDAt(t, repo, repo.IndexPath, "a.txt")
+			bBefore := indexOIDAt(t, repo, repo.IndexPath, "b.txt")
+			indexBefore, err := os.ReadFile(repo.IndexPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := "side-effects"
+			if fail {
+				mode = "side-effects-fail"
+			}
+			cfg := helperConfig(mode, []string{"a.txt"}, map[string]string{
+				"RUN_ON_STAGED_HELPER_UNMATCHED": "b.txt",
+				"RUN_ON_STAGED_HELPER_UNTRACKED": "new.txt",
+			})
+			summary, runErr := Run(context.Background(), repo, cfg, helperRunOptions())
+			if fail {
+				if runErr == nil {
+					t.Fatal("Run succeeded, want task failure")
+				}
+				if !summary.RolledBack || len(summary.Restaged) != 0 {
+					t.Fatalf("summary = %#v, want verified rollback with no restage", summary)
+				}
+				if got := indexOIDAt(t, repo, repo.IndexPath, "a.txt"); got != aBefore {
+					t.Fatalf("matched index OID = %q, want %q", got, aBefore)
+				}
+				if got := readStagedFile(t, root, "a.txt"); got != "alpha\n" {
+					t.Fatalf("matched worktree = %q, want original", got)
+				}
+			} else {
+				if runErr != nil {
+					t.Fatal(runErr)
+				}
+				if !reflect.DeepEqual(summary.Restaged, []string{"a.txt"}) {
+					t.Fatalf("Restaged = %q, want [a.txt]", summary.Restaged)
+				}
+				if got := indexContentAt(t, repo, repo.IndexPath, "a.txt"); got != "formatted\n" {
+					t.Fatalf("matched index content = %q", got)
+				}
+			}
+			if got := indexOIDAt(t, repo, repo.IndexPath, "b.txt"); got != bBefore {
+				t.Fatalf("unmatched tracked index OID = %q, want %q", got, bBefore)
+			}
+			if got := indexContentAt(t, repo, repo.IndexPath, "b.txt"); got != "beta\n" {
+				t.Fatalf("unmatched tracked staged content = %q", got)
+			}
+			if got := readStagedFile(t, root, "b.txt"); got != "task unmatched edit\n" {
+				t.Fatalf("unmatched tracked worktree = %q, want the task side effect", got)
+			}
+			if got := readStagedFile(t, root, "new.txt"); got != "task untracked\n" {
+				t.Fatalf("untracked worktree = %q, want the task side effect", got)
+			}
+			if got := indexOIDAt(t, repo, repo.IndexPath, "new.txt"); got != "" {
+				t.Fatalf("untracked side effect was staged into the index: %q", got)
+			}
+			if fail {
+				after, err := os.ReadFile(repo.IndexPath)
+				if err != nil || !bytes.Equal(indexBefore, after) {
+					t.Fatalf("verified rollback changed the effective index: %v", err)
+				}
+			}
+			mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
+		})
+	}
+}
+
+func TestRunMatchedPathReplacedWithUnsupportedObjectRetainsEvidence(t *testing.T) {
+	t.Run("directory", func(t *testing.T) {
+		root, repo := runOnStagedRepository(t)
+		writeStagedFile(t, root, "a.txt", "base\n")
+		stagePaths(t, repo, "a.txt")
+		requireUnsupportedObjectEvidence(t, repo, helperConfig("replace-dir", []string{"a.txt"}, nil), func(t *testing.T) {
+			info, err := os.Lstat(filepath.Join(root, "a.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.IsDir() {
+				t.Fatalf("matched path mode = %v, want directory retained", info.Mode())
+			}
+			data, err := os.ReadFile(filepath.Join(root, "a.txt", "child.txt"))
+			if err != nil || string(data) != "child\n" {
+				t.Fatalf("child content = %q, %v; want untouched directory contents", data, err)
+			}
+		})
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require privileges on Windows")
+		}
+		root, repo := runOnStagedRepository(t)
+		writeStagedFile(t, root, "a.txt", "base\n")
+		stagePaths(t, repo, "a.txt")
+		writeStagedFile(t, root, "victim.txt", "victim\n")
+		requireUnsupportedObjectEvidence(t, repo, helperConfig("replace-symlink", []string{"a.txt"}, map[string]string{"RUN_ON_STAGED_HELPER_TARGET": "victim.txt"}), func(t *testing.T) {
+			info, err := os.Lstat(filepath.Join(root, "a.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("matched path mode = %v, want symlink retained", info.Mode())
+			}
+			target, err := os.Readlink(filepath.Join(root, "a.txt"))
+			if err != nil || target != "victim.txt" {
+				t.Fatalf("symlink target = %q, %v; want victim.txt", target, err)
+			}
+			if got := readStagedFile(t, root, "victim.txt"); got != "victim\n" {
+				t.Fatalf("symlink target was modified to %q", got)
+			}
+		})
+	})
+}
+
+func requireUnsupportedObjectEvidence(t *testing.T, repo gitx.Repository, cfg config.Config, check func(*testing.T)) {
+	t.Helper()
+	aBefore := indexOIDAt(t, repo, repo.IndexPath, "a.txt")
+	indexBefore, err := os.ReadFile(repo.IndexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, runErr := Run(context.Background(), repo, cfg, helperRunOptions())
+	if !errors.Is(runErr, txn.ErrRecoveryRequired) {
+		t.Fatalf("Run error = %v, want ErrRecoveryRequired", runErr)
+	}
+	if summary.RolledBack || len(summary.Restaged) != 0 {
+		t.Fatalf("summary = %#v, want no rollback or restage", summary)
+	}
+	check(t)
+	if got := indexOIDAt(t, repo, repo.IndexPath, "a.txt"); got != aBefore {
+		t.Fatalf("matched index OID = %q, want %q", got, aBefore)
+	}
+	indexAfter, err := os.ReadFile(repo.IndexPath)
+	if err != nil || !bytes.Equal(indexBefore, indexAfter) {
+		t.Fatalf("observation failure changed the effective index: %v", err)
+	}
+	journal := gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")
+	if _, err := os.Stat(journal); err != nil {
+		t.Fatalf("journal was not retained: %v", err)
+	}
+	entries := transactionEntries(t, repo)
+	if len(entries) != 1 {
+		t.Fatalf("transaction entries = %v, want one retained transaction", entries)
+	}
+	backup := filepath.Join(gitPathOf(t, repo, ".outflow/run-on-staged/txn"), entries[0], "index.backup")
+	if info, err := os.Stat(backup); err != nil || info.Size() == 0 {
+		t.Fatalf("index backup was not retained: %v", err)
+	}
+}
+
 func TestRunNoOpAndCanceledOutcomes(t *testing.T) {
 	t.Run("noop", func(t *testing.T) {
 		root, repo := runOnStagedRepository(t)
@@ -483,7 +715,7 @@ func TestRunNoOpAndCanceledOutcomes(t *testing.T) {
 		if got := indexOIDAt(t, repo, repo.IndexPath, "a.txt"); got != before {
 			t.Fatalf("no-op changed the index: %q -> %q", before, got)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	})
 
 	t.Run("deletion", func(t *testing.T) {
@@ -505,7 +737,7 @@ func TestRunNoOpAndCanceledOutcomes(t *testing.T) {
 		if got := indexOIDAt(t, repo, repo.IndexPath, "a.txt"); got != "" {
 			t.Fatalf("deletion was not staged: index OID = %q", got)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	})
 
 	t.Run("canceled", func(t *testing.T) {
@@ -546,7 +778,7 @@ func TestRunNoOpAndCanceledOutcomes(t *testing.T) {
 		if got := readStagedFile(t, root, "a.txt"); got != "base\n" {
 			t.Fatalf("worktree = %q, want original bytes after cancellation", got)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	})
 }
 

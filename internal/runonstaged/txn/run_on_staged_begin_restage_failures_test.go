@@ -37,11 +37,11 @@ func TestBeginRejectsGitPathAndMergeMetadataFailures(t *testing.T) {
 	}{
 		{
 			name:    "journal_path",
-			matcher: fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", "outgit/run-on-staged/journal.json"),
+			matcher: fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", ".outflow/run-on-staged/journal.json"),
 		},
 		{
 			name:    "transaction_directory_path",
-			matcher: fakeGitPath("outgit/run-on-staged/txn/"),
+			matcher: fakeGitPath(".outflow/run-on-staged/txn/"),
 		},
 		{
 			name:    "merge_metadata_path",

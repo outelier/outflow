@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
+	coreconfig "github.com/outelier/core/config"
 	"github.com/outelier/core/pathmatch"
 )
 
@@ -17,17 +17,40 @@ type RunOnStaged struct {
 }
 
 type RunOnStagedTask struct {
-	Name     string            `yaml:"name"`
-	Include  []string          `yaml:"include"`
-	Exclude  []string          `yaml:"exclude"`
-	Cwd      string            `yaml:"cwd"`
-	Env      map[string]string `yaml:"env"`
-	Commands [][]string        `yaml:"commands"`
+	Name     string         `yaml:"name"`
+	Include  []string       `yaml:"include"`
+	Exclude  []string       `yaml:"exclude"`
+	Cwd      string         `yaml:"cwd"`
+	Env      coreconfig.Env `yaml:"env"`
+	Commands [][]string     `yaml:"commands"`
+}
+
+// ResolveEnv validates Outflow's task environment and returns its overrides.
+func (task RunOnStagedTask) ResolveEnv() (map[string]string, error) {
+	env, err := task.Env.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	for key := range env {
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+			return nil, errors.New("environment key is reserved")
+		}
+	}
+	return env, nil
 }
 
 type wireRunOnStaged struct {
-	Concurrency *int              `yaml:"concurrency"`
-	Tasks       []RunOnStagedTask `yaml:"tasks"`
+	Concurrency *int                  `yaml:"concurrency"`
+	Tasks       []wireRunOnStagedTask `yaml:"tasks"`
+}
+
+type wireRunOnStagedTask struct {
+	Name     string          `yaml:"name"`
+	Include  []string        `yaml:"include"`
+	Exclude  []string        `yaml:"exclude"`
+	Cwd      string          `yaml:"cwd"`
+	Env      coreconfig.Node `yaml:"env"`
+	Commands [][]string      `yaml:"commands"`
 }
 
 var (
@@ -65,6 +88,12 @@ func ResolveRunOnStagedCwd(root, cwd string) (string, error) {
 	defer func() { _ = handle.Close() }()
 	info, err := handle.Stat(relative)
 	if err != nil {
+		if isRootEscape(err) {
+			return "", fmt.Errorf("%w: cwd must stay inside the checkout", ErrInvalidRunOnStagedCwd)
+		}
+		if hasNonDirectoryPrefix(handle, cwd) {
+			return "", fmt.Errorf("%w: cwd must name a directory", ErrInvalidRunOnStagedCwd)
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			return resolved, nil
 		}
@@ -146,10 +175,8 @@ func (value RunOnStaged) validate(workDir string) error {
 		if err := validateRunOnStagedCwd(task.Cwd, workDir); err != nil {
 			return fmt.Errorf("run-on-staged.tasks[%d].cwd: %w", i, err)
 		}
-		for key := range task.Env {
-			if err := validateRunOnStagedEnvKey(key); err != nil {
-				return fmt.Errorf("run-on-staged.tasks[%d].env: %w", i, err)
-			}
+		if _, err := task.ResolveEnv(); err != nil {
+			return fmt.Errorf("run-on-staged.tasks[%d].env: %w", i, err)
 		}
 		if len(task.Commands) == 0 {
 			return fmt.Errorf("run-on-staged.tasks[%d].commands must not be empty", i)
@@ -163,16 +190,33 @@ func (value RunOnStaged) validate(workDir string) error {
 	return nil
 }
 
-var envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+// hasNonDirectoryPrefix reports whether a proper path component of cwd resolves
+// to a non-directory. Walking components through os.Root avoids comparing
+// platform errno values, where ENOTDIR and a missing path can share a code.
+func hasNonDirectoryPrefix(handle *os.Root, cwd string) bool {
+	parts := strings.Split(cwd, "/")
+	for i := 1; i < len(parts); i++ {
+		info, err := handle.Stat(filepath.FromSlash(strings.Join(parts[:i], "/")))
+		if err != nil {
+			continue
+		}
+		if !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
 
-func validateRunOnStagedEnvKey(key string) error {
-	if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
-		return errors.New("environment key is reserved")
+// Go 1.27's os.Root reports confinement violations with an unexported
+// "path escapes from parent" error. Match only that exact PathError cause so
+// policy-invalid symlinks become ErrInvalidRunOnStagedCwd; other OS I/O errors
+// stay operational.
+func isRootEscape(err error) bool {
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		return false
 	}
-	if !envKey.MatchString(key) {
-		return errors.New("environment key is not an ASCII name")
-	}
-	return nil
+	return pathErr.Err != nil && pathErr.Err.Error() == "path escapes from parent"
 }
 
 func validateRunOnStagedCwd(cwd, workDir string) error {

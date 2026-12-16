@@ -148,7 +148,7 @@ func TestCheckTemporaryCommitIndexReportsNonregularIndex(t *testing.T) {
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "1")
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
 	t.Setenv("GIT_INDEX_FILE", path)
 
 	err := CheckTemporaryCommitIndex(repo)
@@ -202,13 +202,13 @@ func TestRequireRegularJournalReportsStatFailure(t *testing.T) {
 
 func TestPostCommitRefusesNonDirectoryMetadataPortably(t *testing.T) {
 	t.Parallel()
-	t.Run("outgit_regular_file", func(t *testing.T) {
+	t.Run("outflow_regular_file", func(t *testing.T) {
 		f := newPostCommitFixture(t)
-		outgit := filepath.Join(f.Repo.GitDir, "outgit")
-		if err := os.RemoveAll(outgit); err != nil {
+		outflow := filepath.Join(f.Repo.GitDir, ".outflow")
+		if err := os.RemoveAll(outflow); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(outgit, []byte("not a directory\n"), 0o600); err != nil {
+		if err := os.WriteFile(outflow, []byte("not a directory\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		err := PostCommit(t.Context(), f.Repo, ".git/index", postCommitAllow)

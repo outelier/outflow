@@ -41,7 +41,7 @@ func runGit(dir string, args ...string) error {
 
 func testBinary(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "outgit-bin")
+	path := filepath.Join(t.TempDir(), "outflow-bin")
 	if err := os.WriteFile(path, []byte("binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestInstallOwnsAndUninstallRemoves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(wrapper), "#!/bin/sh\n# managed by outgit; do not edit\n") {
+	if !strings.HasPrefix(string(wrapper), "#!/bin/sh\n# managed by outflow; do not edit\n") {
 		t.Fatalf("wrapper header = %q", wrapper)
 	}
 
@@ -177,7 +177,7 @@ func TestRegistryUsesSHA256AndNeverGitIndexLock(t *testing.T) {
 	if _, err := store.Install(context.Background(), []string{"pre-commit"}, testBinary(t), false); err != nil {
 		t.Fatal(err)
 	}
-	registryPath := filepath.Join(repo.GitDir, "outgit", "hooks.json")
+	registryPath := filepath.Join(repo.GitDir, ".outflow", "hooks.json")
 	data, err := os.ReadFile(registryPath)
 	if err != nil {
 		t.Fatal(err)
@@ -201,11 +201,11 @@ func TestRegistryUsesSHA256AndNeverGitIndexLock(t *testing.T) {
 
 func TestRegistryLockSerializesInstall(t *testing.T) {
 	repo, _ := testRepository(t)
-	lockDir := filepath.Join(repo.GitDir, "outgit")
+	lockDir := filepath.Join(repo.GitDir, ".outflow")
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	held, err := lockx.Acquire(filepath.Join(lockDir, "hooks.lock"))
+	held, err := lockx.Acquire(filepath.Join(lockDir, ".lock"), "outflow hooks")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestInstallUnchangedLeavesRegistryBytesUntouched(t *testing.T) {
 	if _, err := store.Install(context.Background(), []string{"pre-commit"}, binary, false); err != nil {
 		t.Fatal(err)
 	}
-	registryPath := filepath.Join(repo.GitDir, "outgit", "hooks.json")
+	registryPath := filepath.Join(repo.GitDir, ".outflow", "hooks.json")
 	before, err := os.ReadFile(registryPath)
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +278,7 @@ func TestInstallPreflightsAllNamesBeforeWriting(t *testing.T) {
 	if err := os.WriteFile(foreignPath, foreign, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	registryPath := filepath.Join(repo.GitDir, "outgit", "hooks.json")
+	registryPath := filepath.Join(repo.GitDir, ".outflow", "hooks.json")
 
 	_, err := (Store{Repo: &repo}).Install(context.Background(), []string{"pre-commit", "pre-push"}, testBinary(t), false)
 	if err == nil || !strings.Contains(err.Error(), `hook "pre-push" is foreign`) {
@@ -310,11 +310,11 @@ func TestInstallPreservesIndexLockWhileRegistryLeaseIsHeld(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lockDir := filepath.Join(repo.GitDir, "outgit")
+	lockDir := filepath.Join(repo.GitDir, ".outflow")
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	held, err := lockx.Acquire(filepath.Join(lockDir, "hooks.lock"))
+	held, err := lockx.Acquire(filepath.Join(lockDir, ".lock"), "outflow hooks")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +345,7 @@ func TestInstallIdempotentPreservesWrapperAndRegistryIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	hookPath := filepath.Join(repo.GitDir, "hooks", "pre-commit")
-	registryPath := filepath.Join(repo.GitDir, "outgit", "hooks.json")
+	registryPath := filepath.Join(repo.GitDir, ".outflow", "hooks.json")
 	wrapperInfo, err := os.Lstat(hookPath)
 	if err != nil {
 		t.Fatal(err)
@@ -467,7 +467,7 @@ func TestStateInstallRegistryRenameFailureCleansWrapperAndTemp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".outgit-hook-") {
+		if strings.HasPrefix(entry.Name(), ".outflow-hook-") {
 			t.Fatalf("temporary registry file remains: %s", entry.Name())
 		}
 	}
@@ -639,13 +639,60 @@ func TestRollbackReportsConcurrentReplacementWithoutClobber(t *testing.T) {
 func TestInstallRefusesDifferentExecutableWithoutChangingExistingWrapper(t *testing.T) {
 	repo, _ := testRepository(t)
 	store := Store{Repo: &repo}
-	if _, err := store.Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err != nil {
+	first := testBinary(t)
+	if _, err := store.Install(t.Context(), []string{"pre-commit"}, first, false); err != nil {
 		t.Fatal(err)
 	}
+	hookPath := filepath.Join(repo.GitDir, "hooks", "pre-commit")
+	before, err := os.ReadFile(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hookPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modeAfterChmod, err := os.Lstat(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && modeAfterChmod.Mode().Perm() != 0o644 {
+		t.Fatalf("fixture mode = %o, want 644", modeAfterChmod.Mode().Perm())
+	}
+
+	status, err := store.Status(t.Context())
+	if err != nil || len(status) != 1 || !status[0].Owned || status[0].State != "owned" {
+		t.Fatalf("non-executable owned wrapper status = %v, %v", status, err)
+	}
+	if _, err := store.Install(t.Context(), []string{"pre-commit"}, first, false); err != nil {
+		t.Fatalf("reinstalling the same binary failed: %v", err)
+	}
+	afterSame, err := os.ReadFile(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterSameInfo, err := os.Lstat(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, afterSame) || !os.SameFile(modeAfterChmod, afterSameInfo) || afterSameInfo.Mode().Perm() != modeAfterChmod.Mode().Perm() {
+		t.Fatalf("reinstall rewrote or repaired the non-executable wrapper: mode %v -> %v", modeAfterChmod.Mode(), afterSameInfo.Mode())
+	}
+
 	if _, err := store.Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err == nil || !strings.Contains(err.Error(), "different executable") {
 		t.Fatalf("Install error = %v, want executable mismatch", err)
 	}
-	status, err := store.Status(t.Context())
+	afterRefusal, err := os.ReadFile(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterRefusalInfo, err := os.Lstat(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, afterRefusal) || afterRefusalInfo.Mode().Perm() != modeAfterChmod.Mode().Perm() {
+		t.Fatalf("refused executable mismatch changed wrapper: mode %v -> %v", modeAfterChmod.Mode(), afterRefusalInfo.Mode())
+	}
+	status, err = store.Status(t.Context())
 	if err != nil || len(status) != 1 || !status[0].Owned {
 		t.Fatalf("existing wrapper no longer owned: %v, %v", status, err)
 	}
@@ -803,7 +850,7 @@ func TestEmptyOperationsDoNotCreateRegistry(t *testing.T) {
 	if statuses, err := store.Uninstall(context.Background(), nil); err != nil || statuses != nil {
 		t.Fatalf("empty uninstall = %#v, %v", statuses, err)
 	}
-	if _, err := os.Stat(filepath.Join(repo.GitDir, "outgit", "hooks.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(repo.GitDir, ".outflow", "hooks.json")); !os.IsNotExist(err) {
 		t.Fatalf("registry stat = %v, want absent", err)
 	}
 }

@@ -46,9 +46,6 @@ func Recover(ctx context.Context, repo gitx.Repository, dryRun bool) (RecoveryRe
 	if err := t.admitJournal(journal); err != nil {
 		return result, err
 	}
-	if journal.PID <= 0 || journal.StartedAt.IsZero() {
-		return result, recoveryf("journal at %s lacks transaction diagnostics", t.journalPath)
-	}
 	state, err := t.recoverJournal(ctx, journal, dryRun)
 	if err != nil {
 		return result, fmt.Errorf("%w: preserved journal at %s: %w", ErrRecoveryRequired, t.journalPath, err)

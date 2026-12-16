@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/outelier/outgit/internal/testgit"
+	"github.com/outelier/outflow/internal/testgit"
 )
 
 func TestMain(m *testing.M) {

@@ -1,4 +1,4 @@
-// Package txn implements the Outgit write-ahead transaction substrate.
+// Package txn implements the Outflow write-ahead transaction substrate.
 //
 // A transaction owns a per-worktree lease, a durable journal, an index backup,
 // and the transaction-private raw snapshots used to reconcile partially staged
@@ -9,7 +9,8 @@ package txn
 
 import (
 	"context"
-	"encoding/json"
+	jsontext "encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -39,8 +40,8 @@ const (
 // or verify. Worktree and Merge map a path or Git metadata name to a Git blob
 // hash; Modes records the effective Git mode; Perms records the exact,
 // platform-meaningful permission bits; OIDs map a matched path to its
-// effective-index object ID. Perms is additive to the schema, so older
-// journals remain readable.
+// effective-index object ID. Worktree verification requires permission evidence
+// for matched paths; an initial prepared journal may have no matched paths.
 type Checkpoint struct {
 	Head        string            `json:"head"`
 	Branch      string            `json:"branch"`
@@ -52,14 +53,6 @@ type Checkpoint struct {
 	Merge       map[string]string `json:"merge"`
 	OIDs        map[string]string `json:"oids"`
 	IndexModes  map[string]string `json:"index_modes,omitempty"`
-}
-
-// PatchRecord is retained for journal schema compatibility. G2.2 no longer
-// generates or applies patches; PartialRecord is the current recovery evidence.
-type PatchRecord struct {
-	Path      string `json:"path"`
-	PatchFile string `json:"patch_file"`
-	PatchID   string `json:"patch_id"`
 }
 
 // PartialRecord is the private, Git-produced reconciliation evidence for one
@@ -80,7 +73,7 @@ type PartialRecord struct {
 	CandidateOID  string `json:"candidate_oid,omitempty"`
 }
 
-// Journal is the write-ahead record at <git-path outgit/run-on-staged/journal.json>.
+// Journal is the write-ahead record at <git-path .outflow/run-on-staged/journal.json>.
 type Journal struct {
 	SchemaVersion   int             `json:"schema_version"`
 	ID              string          `json:"id"`
@@ -90,7 +83,7 @@ type Journal struct {
 	Dir             string          `json:"dir"`
 	Root            string          `json:"root"`
 	IndexRole       string          `json:"index_role"`
-	ParentPrepared  bool            `json:"parent_prepared,omitempty"`
+	ParentPrepared  bool            `json:"parent_prepared,omitzero"`
 	PostCommitIndex string          `json:"post_commit_index,omitempty"`
 	PostCommitHead  string          `json:"post_commit_head,omitempty"`
 	CommitTree      string          `json:"commit_tree,omitempty"`
@@ -98,7 +91,6 @@ type Journal struct {
 	Intended        *Checkpoint     `json:"intended,omitempty"`
 	Verified        *Checkpoint     `json:"verified,omitempty"`
 	Files           []string        `json:"files"`
-	Patches         []PatchRecord   `json:"patches"`
 	Partials        []PartialRecord `json:"partials,omitempty"`
 }
 
@@ -306,7 +298,7 @@ func syncDirIfExists(dir string) error {
 }
 
 func persistJournal(path string, journal Journal) error {
-	data, err := json.MarshalIndent(journal, "", "  ")
+	data, err := json.Marshal(journal, json.Deterministic(true), jsontext.Multiline(true), jsontext.WithIndent("  "))
 	if err != nil {
 		return err
 	}
@@ -320,13 +312,16 @@ func readJournal(path string) (Journal, error) {
 		return Journal{}, err
 	}
 	var journal Journal
-	if err := json.Unmarshal(data, &journal); err != nil {
+	if err := json.Unmarshal(data, &journal, json.RejectUnknownMembers(true)); err != nil {
 		return Journal{}, fmt.Errorf("%w: invalid journal: %v", ErrRecoveryRequired, err)
 	}
 	if journal.SchemaVersion != JournalSchemaVersion {
 		return Journal{}, fmt.Errorf("%w: unsupported journal schema %d", ErrRecoveryRequired, journal.SchemaVersion)
 	}
 	if err := validatePhase(journal.Phase); err != nil {
+		return Journal{}, err
+	}
+	if err := validateIndexRole(journal.IndexRole); err != nil {
 		return Journal{}, err
 	}
 	return journal, nil

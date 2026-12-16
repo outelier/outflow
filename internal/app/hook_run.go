@@ -14,9 +14,9 @@ import (
 	"github.com/outelier/core/execx"
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/lockx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/hooks"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/hooks"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 const maxHookStdin = 16 << 20
@@ -39,7 +39,7 @@ var defaultDispatch hookDispatch = hooks.Dispatch
 
 // defaultWrapperInvocation reports whether the current process was started in
 // the wrapper invocation form. A generated wrapper execs the absolute binary
-// with "--" immediately after it, while a manual `outgit hooks run` has no
+// with "--" immediately after it, while a manual `outflow hooks run` has no
 // terminator in that position, so manual runs keep resolving commands through
 // PATH. This is a wrapper-shape discriminator, not an ownership or security
 // check.
@@ -52,12 +52,12 @@ func wrapperArgv(argv []string) bool {
 }
 
 // dispatchSelfBinary resolves the binary already started by a wrapper, but only
-// when this hook can actually use it. Commands without a literal "outgit"
+// when this hook can actually use it. Commands without a literal "outflow"
 // executable never incur the lookup. When the hook does contain one and the
 // process cannot name its own executable, resolution fails closed instead of
 // returning an empty value that would silently fall back to PATH.
 func (a *App) dispatchSelfBinary(name string, commands [][]string) (string, error) {
-	if !hasOutgitExecutable(commands) {
+	if !hasOutflowExecutable(commands) {
 		return "", nil
 	}
 	if a.wrapperInvoked == nil || !a.wrapperInvoked() {
@@ -65,14 +65,14 @@ func (a *App) dispatchSelfBinary(name string, commands [][]string) (string, erro
 	}
 	binary, err := a.executable()
 	if err != nil {
-		return "", fmt.Errorf("installed hook %q: literal %q command requires the running binary: %w", name, hooks.OutgitExecutable, err)
+		return "", fmt.Errorf("installed hook %q: literal %q command requires the running binary: %w", name, hooks.OutflowExecutable, err)
 	}
 	return binary, nil
 }
 
-func hasOutgitExecutable(commands [][]string) bool {
+func hasOutflowExecutable(commands [][]string) bool {
 	for _, command := range commands {
-		if len(command) > 0 && command[0] == hooks.OutgitExecutable {
+		if len(command) > 0 && command[0] == hooks.OutflowExecutable {
 			return true
 		}
 	}
@@ -80,14 +80,14 @@ func hasOutgitExecutable(commands [][]string) bool {
 }
 
 // RunInstalledHook is the installed-wrapper entry point. It is separate from
-// cli.Run so Git's arguments can never be parsed as Outgit flags or global
+// cli.Run so Git's arguments can never be parsed as Outflow flags or global
 // output options, and so the child receives the real process streams.
 func RunInstalledHook(ctx context.Context, name string, args []string, streams cli.Streams) int {
 	return newApp("").runInstalledHook(ctx, name, args, streams)
 }
 
 func (a *App) runInstalledHook(ctx context.Context, name string, args []string, streams cli.Streams) int {
-	if os.Getenv("OUTGIT_SKIP_HOOKS") == "1" {
+	if os.Getenv("OUTFLOW_SKIP_HOOKS") == "1" {
 		return cli.ExitOK
 	}
 	if !config.IsHookName(name) {
@@ -175,14 +175,14 @@ func (a *App) runNativePostCommit(ctx context.Context, repository gitx.Repositor
 		return installedPostCommitFailure(streams, err)
 	}
 	if !status.Owned {
-		return installedHookFailure(streams, cli.ExitError, errors.New("post-commit hook is not owned by outgit"))
+		return installedHookFailure(streams, cli.ExitError, errors.New("post-commit hook is not owned by outflow"))
 	}
 	if status.Internal {
 		if err := txn.PostCommit(ctx, repository, os.Getenv("GIT_INDEX_FILE"), func() error {
 			return a.verifyPostCommitCleanup(ctx, store)
 		}); err != nil {
-			if streams.Err != nil {
-				_, _ = fmt.Fprintf(streams.Err, "outgit: post-commit cleanup failed: %v\npreserved transaction data is intact; run \"outgit run-on-staged recover\" before retrying\n", err)
+			if !errors.Is(err, lockx.ErrHeld) && streams.Err != nil {
+				_, _ = fmt.Fprintf(streams.Err, "outflow: post-commit cleanup failed: %v\npreserved transaction data is intact; run \"outflow run-on-staged recover\" before retrying\n", err)
 			}
 			return installedPostCommitFailure(streams, err)
 		}
@@ -233,7 +233,10 @@ func (a *App) verifyPostCommitCleanup(ctx context.Context, store hooks.Store) er
 }
 
 func installedPostCommitFailure(streams cli.Streams, err error) int {
-	if errors.Is(err, txn.ErrRecoveryRequired) || errors.Is(err, lockx.ErrHeld) {
+	if errors.Is(err, lockx.ErrHeld) {
+		return installedHookFailure(streams, cli.ExitLock, err)
+	}
+	if errors.Is(err, txn.ErrRecoveryRequired) {
 		return cli.ExitRecovery
 	}
 	return installedHookFailure(streams, cli.ExitError, err)
@@ -249,19 +252,19 @@ func installedHookFailure(streams cli.Streams, code int, err error) int {
 // installedSelfBinary resolves the absolute binary the wrapper started. The
 // native entry always runs from a wrapper, so no argv-shape check is needed.
 func (a *App) installedSelfBinary(name string, commands [][]string) (string, error) {
-	if !hasOutgitExecutable(commands) {
+	if !hasOutflowExecutable(commands) {
 		return "", nil
 	}
 	binary, err := a.executable()
 	if err != nil {
-		return "", fmt.Errorf("installed hook %q: literal %q command requires the running binary: %w", name, hooks.OutgitExecutable, err)
+		return "", fmt.Errorf("installed hook %q: literal %q command requires the running binary: %w", name, hooks.OutflowExecutable, err)
 	}
 	return binary, nil
 }
 
 // runHook handles the manual `hooks run` CLI path. It loads the same
-// configuration as every other Outgit command, never runs post-commit cleanup,
-// and never consults OUTGIT_SKIP_HOOKS; only installed wrappers honor the bypass.
+// configuration as every other Outflow command, never runs post-commit cleanup,
+// and never consults OUTFLOW_SKIP_HOOKS; only installed wrappers honor the bypass.
 func (a *App) runHook(ctx context.Context, inv cli.Invocation) error {
 	name, args, err := parseHookRun(inv.Args[2:])
 	if err != nil {

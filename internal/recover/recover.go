@@ -8,11 +8,15 @@ import (
 	"io"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/core/lockx"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 func Recover(ctx context.Context, repo gitx.Repository, dryRun bool, out io.Writer) error {
 	result, err := txn.Recover(ctx, repo, dryRun)
+	if errors.Is(err, lockx.ErrHeld) {
+		return err
+	}
 	var message string
 	switch result.State {
 	case "none":
@@ -33,5 +37,8 @@ func Recover(ctx context.Context, repo gitx.Repository, dryRun bool, out io.Writ
 
 func JSON(ctx context.Context, repo gitx.Repository, dryRun bool, out io.Writer) error {
 	result, err := txn.Recover(ctx, repo, dryRun)
+	if errors.Is(err, lockx.ErrHeld) {
+		return err
+	}
 	return errors.Join(err, json.NewEncoder(out).Encode(result))
 }

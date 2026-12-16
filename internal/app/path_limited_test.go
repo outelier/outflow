@@ -12,23 +12,23 @@ import (
 	"testing"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/hooks"
+	"github.com/outelier/outflow/internal/hooks"
 )
 
 func TestDualInstalledHooksReconcileActualPathLimitedCommit(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "outgit")
+	binary := filepath.Join(t.TempDir(), "outflow")
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	if out, err := pathLimitedCommand(t, "", "go", "build", "-o", binary, "../../cmd/outgit"); err != nil {
-		t.Fatalf("build outgit: %v\n%s", err, out)
+	if out, err := pathLimitedCommand(t, "", "go", "build", "-o", binary, "../../cmd/outflow"); err != nil {
+		t.Fatalf("build outflow: %v\n%s", err, out)
 	}
 	t.Setenv("GIT_INDEX_FILE", "")
 	if err := os.Unsetenv("GIT_INDEX_FILE"); err != nil {
 		t.Fatal(err)
 	}
 
-	t.Setenv("OUTGIT_SKIP_HOOKS", "")
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "")
 	t.Setenv("PATH", filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, kind := range []string{"real_path_limited", "alternate_path_limited"} {
 		t.Run(kind, func(t *testing.T) {
@@ -75,7 +75,7 @@ func TestDualInstalledHooksReconcileActualPathLimitedCommit(t *testing.T) {
 			observationPath := filepath.Join(t.TempDir(), "post-commit-observation.jsonl")
 			writeConfig(t, root, fmt.Sprintf(`version: 1
 hooks:
-  pre-commit: [[outgit, run-on-staged]]
+  pre-commit: [[outflow, run-on-staged]]
   post-commit: [%s]
 run-on-staged:
   tasks:
@@ -130,7 +130,7 @@ run-on-staged:
 			if kind == "alternate_path_limited" && !bytes.Equal(read(repo.IndexPath), defaultIndex) {
 				t.Fatal("alternate path-limited commit changed the default index")
 			}
-			if _, err := os.Stat(filepath.Join(repo.GitDir, "outgit", "run-on-staged", "journal.json")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(repo.GitDir, ".outflow", "run-on-staged", "journal.json")); !os.IsNotExist(err) {
 				t.Fatalf("post-commit left the journal: %v", err)
 			}
 		})
@@ -141,14 +141,14 @@ run-on-staged:
 // pre-commit handoff. The owned native post-commit wrapper must finish cleanup
 // from its journal before it tries, and fails, to load configured commands.
 func TestPostCommitCleanupDoesNotDependOnYAML(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "outgit")
+	binary := filepath.Join(t.TempDir(), "outflow")
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	if out, err := pathLimitedCommand(t, "", "go", "build", "-o", binary, "../../cmd/outgit"); err != nil {
-		t.Fatalf("build outgit: %v\n%s", err, out)
+	if out, err := pathLimitedCommand(t, "", "go", "build", "-o", binary, "../../cmd/outflow"); err != nil {
+		t.Fatalf("build outflow: %v\n%s", err, out)
 	}
-	t.Setenv("OUTGIT_SKIP_HOOKS", "")
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "")
 	t.Setenv("GIT_INDEX_FILE", "")
 	if err := os.Unsetenv("GIT_INDEX_FILE"); err != nil {
 		t.Fatal(err)
@@ -183,12 +183,12 @@ func TestPostCommitCleanupDoesNotDependOnYAML(t *testing.T) {
 	run(0, "git", "add", "a.txt")
 	run(0, "git", "commit", "-m", "base")
 
-	configPath := filepath.Join(root, "outgit.yaml")
+	configPath := filepath.Join(root, "outflow.yaml")
 	marker := filepath.Join(t.TempDir(), "post-commit-dispatched")
 	writeConfig(t, root, fmt.Sprintf(`version: 1
 hooks:
   pre-commit:
-    - [outgit, run-on-staged]
+    - [outflow, run-on-staged]
     - %s
   post-commit:
     - %s
@@ -210,14 +210,14 @@ run-on-staged:
 	if got := string(run(0, "git", "show", "HEAD:a.txt")); got != "formatted\n" {
 		t.Fatalf("committed a.txt = %q", got)
 	}
-	journal := filepath.Join(root, ".git", "outgit", "run-on-staged", "journal.json")
+	journal := repositoryGitPath(t, root, ".outflow/run-on-staged/journal.json")
 	if _, err := os.Stat(journal); !os.IsNotExist(err) {
 		t.Fatalf("journal remains after cleanup: %v", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("configured post-commit command ran despite invalid YAML: %v", err)
 	}
-	if !strings.Contains(strings.ToLower(string(output)), "configuration") && !strings.Contains(strings.ToLower(string(output)), "outgit") {
+	if !strings.Contains(strings.ToLower(string(output)), "configuration") && !strings.Contains(strings.ToLower(string(output)), "outflow") {
 		t.Logf("post-commit guidance output: %s", output)
 	}
 }

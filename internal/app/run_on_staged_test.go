@@ -9,15 +9,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/lockx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/runonstaged"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/runonstaged"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 const runOnStagedConfig = `version: 1
@@ -44,7 +46,7 @@ func TestRunOnStagedDryRunExactJSONAndNoEnv(t *testing.T) {
 	writeRepoFile(t, dir, "src/a.go", "package a\n")
 	writeRepoFile(t, dir, "notes.txt", "notes\n")
 	runGit(t, dir, "add", "--", "src/a.go", "notes.txt")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), runOnStagedConfig)
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), runOnStagedConfig)
 	before := snapshotRepository(t, dir)
 
 	result := runCLI(t, dir, configPath, "--json", "--dry-run", "run-on-staged")
@@ -65,7 +67,7 @@ func TestRunOnStagedDryRunExactJSONAndNoEnv(t *testing.T) {
 	if after := snapshotRepository(t, dir); !bytes.Equal(before, after) {
 		t.Fatal("dry-run changed repository state")
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".git", "outgit")); !os.IsNotExist(err) {
+	if _, err := os.Stat(repositoryGitPath(t, dir, ".outflow")); !os.IsNotExist(err) {
 		t.Fatalf("dry-run created transaction state: %v", err)
 	}
 	decoder := json.NewDecoder(strings.NewReader(result.out))
@@ -84,7 +86,7 @@ func TestRunOnStagedDryRunExactJSONAndNoEnv(t *testing.T) {
 
 func TestRunOnStagedJSONUsesEmptyArrays(t *testing.T) {
 	dir := initRepository(t)
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\n")
 	result := runCLI(t, dir, configPath, "--json", "--dry-run", "run-on-staged")
 	if result.code != cli.ExitOK {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
@@ -98,7 +100,7 @@ func TestRunOnStagedResolvesCwdFromGitRootWithNestedCwd(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "web/a.ts", "export {}\n")
 	runGit(t, dir, "add", "--", "web/a.ts")
-	writeConfigAt(t, filepath.Join(dir, "sub", "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: web\n      include: [\"**/*.ts\"]\n      cwd: web\n      commands: [[tool]]\n")
+	writeConfigAt(t, filepath.Join(dir, "sub", "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: web\n      include: [\"**/*.ts\"]\n      cwd: web\n      commands: [[tool]]\n")
 	result := runCLI(t, filepath.Join(dir, "sub"), "", "--json", "--dry-run", "run-on-staged")
 	if result.code != cli.ExitOK {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
@@ -114,7 +116,7 @@ func TestRunOnStagedResolvesCwdFromGitRootWithNestedCwd(t *testing.T) {
 
 func TestRunOnStagedArgumentValidation(t *testing.T) {
 	dir := initRepository(t)
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\n")
 	for _, args := range [][]string{
 		{"--dry-run", "run-on-staged", "--scope"},
 		{"--dry-run", "run-on-staged", "--scope", ""},
@@ -136,11 +138,11 @@ func TestRunOnStagedExitCodesForInvalidConfigDiscoveryAndPlan(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "src/a.go", "package a\n")
 	runGit(t, dir, "add", "--", "src/a.go")
-	invalid := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: bad\n      include: [\"**/*\"]\n      commands: [[tool, \"x{files}\"]]\n")
+	invalid := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: bad\n      include: [\"**/*\"]\n      commands: [[tool, \"x{files}\"]]\n")
 	if result := runCLI(t, dir, invalid, "--dry-run", "run-on-staged"); result.code != cli.ExitUsage {
 		t.Fatalf("invalid config exit = %d, want %d (%s)", result.code, cli.ExitUsage, result.err)
 	}
-	valid := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\n")
+	valid := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\n")
 	for _, args := range [][]string{
 		{"--dry-run", "run-on-staged", "--scope", "["},
 		{"--dry-run", "run-on-staged", "--scope", "/absolute"},
@@ -150,18 +152,18 @@ func TestRunOnStagedExitCodesForInvalidConfigDiscoveryAndPlan(t *testing.T) {
 		}
 	}
 	empty := initRepository(t)
-	invalidInclude := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: bad\n      include: [\"[\"]\n      commands: [[tool]]\n")
+	invalidInclude := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: bad\n      include: [\"[\"]\n      commands: [[tool]]\n")
 	if result := runCLI(t, empty, invalidInclude, "--dry-run", "run-on-staged"); result.code != cli.ExitUsage {
 		t.Fatalf("empty-index invalid include exit = %d, want %d (%s)", result.code, cli.ExitUsage, result.err)
 	}
-	outside := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: out\n      include: [\"**/*.go\"]\n      cwd: src\n      commands: [[tool, \"{files}\"]]\n")
+	outside := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: out\n      include: [\"**/*.go\"]\n      cwd: src\n      commands: [[tool, \"{files}\"]]\n")
 	writeRepoFile(t, dir, "top.go", "package top\n")
 	runGit(t, dir, "add", "--", "top.go")
 	if result := runCLI(t, dir, outside, "--dry-run", "run-on-staged"); result.code != cli.ExitUsage {
 		t.Fatalf("outside cwd exit = %d, want %d (%s)", result.code, cli.ExitUsage, result.err)
 	}
 	plain := t.TempDir()
-	plainConfig := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\n")
+	plainConfig := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\n")
 	if result := runCLI(t, plain, plainConfig, "--dry-run", "run-on-staged"); result.code != cli.ExitError {
 		t.Fatalf("discovery exit = %d, want %d (%s)", result.code, cli.ExitError, result.err)
 	}
@@ -176,7 +178,7 @@ func TestRunOnStagedExitCodesForInvalidConfigDiscoveryAndPlan(t *testing.T) {
 
 func TestRunOnStagedEmptyPlanRunsWithoutState(t *testing.T) {
 	dir := initRepository(t)
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\n")
 	result := runCLI(t, dir, configPath, "run-on-staged")
 	if result.code != cli.ExitOK {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
@@ -184,7 +186,7 @@ func TestRunOnStagedEmptyPlanRunsWithoutState(t *testing.T) {
 	if result.out != "files: 0\n" {
 		t.Fatalf("stdout = %q", result.out)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".git", "outgit")); !os.IsNotExist(err) {
+	if _, err := os.Stat(repositoryGitPath(t, dir, ".outflow")); !os.IsNotExist(err) {
 		t.Fatalf("empty real run created transaction state: %v", err)
 	}
 }
@@ -193,7 +195,7 @@ func TestRunOnStagedRealRunTextQuietAndVerbose(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "a.txt", "a\n")
 	runGit(t, dir, "add", "--", "a.txt")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
 
 	text := runCLI(t, dir, configPath, "run-on-staged")
 	if text.code != cli.ExitOK {
@@ -224,7 +226,7 @@ func TestRunOnStagedRealRunJSONSuccess(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "a.txt", "a\n")
 	runGit(t, dir, "add", "--", "a.txt")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
 	result := runCLI(t, dir, configPath, "--json", "run-on-staged")
 	if result.code != cli.ExitOK {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
@@ -271,7 +273,7 @@ func TestRunOnStagedRealRunTaskFailureIsExitOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, rev-parse, --verify, refs/heads/missing]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, rev-parse, --verify, refs/heads/missing]]\n")
 	result := runCLI(t, dir, configPath, "--json", "run-on-staged")
 	if result.code != cli.ExitError {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
@@ -286,7 +288,7 @@ func TestRunOnStagedRealRunTaskFailureIsExitOne(t *testing.T) {
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("rollback changed the index: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".git", "outgit", "run-on-staged", "journal.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")); !os.IsNotExist(err) {
 		t.Fatalf("rollback left a journal: %v", err)
 	}
 }
@@ -295,9 +297,9 @@ func TestRunOnStagedRealRunRecoveryIsExitThree(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "a.txt", "a\n")
 	runGit(t, dir, "add", "--", "a.txt")
-	journal := filepath.Join(dir, ".git", "outgit", "run-on-staged", "journal.json")
+	journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
 	writeConfigAt(t, journal, "{\"schema_version\":1}\n")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
 	result := runCLI(t, dir, configPath, "--json", "run-on-staged")
 	if result.code != cli.ExitRecovery {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
@@ -313,14 +315,137 @@ func TestRunOnStagedRealRunRecoveryIsExitThree(t *testing.T) {
 	}
 }
 
+func TestRunOnStagedUnsupportedMatchedObjectObservationExitsThree(t *testing.T) {
+	checkEvidence := func(t *testing.T, dir string, indexBefore []byte) {
+		t.Helper()
+		indexAfter, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+		if err != nil || !bytes.Equal(indexBefore, indexAfter) {
+			t.Fatalf("observation failure changed the effective index: %v", err)
+		}
+		journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+		if _, err := os.Stat(journal); err != nil {
+			t.Fatalf("journal was not retained: %v", err)
+		}
+		backups, err := filepath.Glob(repositoryGitPath(t, dir, ".outflow/run-on-staged/txn/*/index.backup"))
+		if err != nil || len(backups) != 1 {
+			t.Fatalf("index backup was not retained: %v, %v", backups, err)
+		}
+	}
+
+	t.Run("directory", func(t *testing.T) {
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "base\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		indexBefore, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: replace\n      include: [\"a.txt\"]\n      commands: ["+pathLimitedHelperCommand(t, "replace-dir", "{files}")+"]\n")
+		result := runCLI(t, dir, configPath, "run-on-staged")
+		if result.code != cli.ExitRecovery {
+			t.Fatalf("exit = %d, want %d (stderr=%q)", result.code, cli.ExitRecovery, result.err)
+		}
+		info, err := os.Lstat(filepath.Join(dir, "a.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("matched path mode = %v, want directory retained", info.Mode())
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "a.txt", "child.txt")); err != nil || string(data) != "child\n" {
+			t.Fatalf("child content = %q, %v; want untouched directory contents", data, err)
+		}
+		checkEvidence(t, dir, indexBefore)
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require privileges on Windows")
+		}
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "base\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		writeRepoFile(t, dir, "victim.txt", "victim\n")
+		indexBefore, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dir, "victim.txt")
+		configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: replace\n      include: [\"a.txt\"]\n      commands: ["+pathLimitedHelperCommand(t, "replace-symlink", target, "{files}")+"]\n")
+		result := runCLI(t, dir, configPath, "run-on-staged")
+		if result.code != cli.ExitRecovery {
+			t.Fatalf("exit = %d, want %d (stderr=%q)", result.code, cli.ExitRecovery, result.err)
+		}
+		info, err := os.Lstat(filepath.Join(dir, "a.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("matched path mode = %v, want symlink retained", info.Mode())
+		}
+		if got, err := os.Readlink(filepath.Join(dir, "a.txt")); err != nil || got != target {
+			t.Fatalf("symlink target = %q, %v; want %q", got, err, target)
+		}
+		if got := readRepoFile(t, dir, "victim.txt"); got != "victim\n" {
+			t.Fatalf("symlink target was modified to %q", got)
+		}
+		checkEvidence(t, dir, indexBefore)
+	})
+}
+
 func TestRunOnStagedRealRunInvalidPlanIsExitTwo(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "a.txt", "a\n")
 	runGit(t, dir, "add", "--", "a.txt")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: bad\n      include: [\"[\"]\n      commands: [[tool]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: bad\n      include: [\"[\"]\n      commands: [[tool]]\n")
 	if result := runCLI(t, dir, configPath, "run-on-staged"); result.code != cli.ExitUsage {
 		t.Fatalf("exit = %d, want %d (%s)", result.code, cli.ExitUsage, result.err)
 	}
+}
+
+func TestRecoveryLockContentionJSON(t *testing.T) {
+	dir := initRepository(t)
+	writeRepoFile(t, dir, "a.txt", "base\n")
+	runGit(t, dir, "add", "--", "a.txt")
+	writeRepoFile(t, dir, "a.txt", "unstaged\n")
+	repo, err := gitx.Discover(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction, err := txn.Begin(context.Background(), repo, "contended")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := transaction.Close(); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := repositoryGitPath(t, dir, "index")
+	indexBefore, indexPresent, _ := readFileIfExists(t, indexPath)
+	worktree := filepath.Join(dir, "a.txt")
+	worktreeBefore, worktreePresent, _ := readFileIfExists(t, worktree)
+	journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+	journalBefore, journalPresent, _ := readFileIfExists(t, journal)
+	lockPath := repositoryGitPath(t, dir, ".outflow/run-on-staged/.lock")
+	holder := holdTestLock(t, lockPath, "outflow run-on-staged")
+	binary := buildSelfBinary(t)
+	code, stdout, stderr := runOutflowBinary(t, binary, dir, "--json", "run-on-staged", "recover")
+	assertLockContentionResult(t, code, stdout, stderr, holder.pid, "outflow run-on-staged", lockHeldEnvelope)
+	if strings.Contains(strings.ToLower(stdout), "recovery required") {
+		t.Fatalf("JSON recovery stdout = %q, reported misleading recovery wording", stdout)
+	}
+	code, stdout, stderr = runOutflowBinary(t, binary, dir, "run-on-staged", "recover")
+	if code != cli.ExitLock || stdout != "" {
+		t.Fatalf("human recovery exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "lock is held") || !strings.Contains(stderr, "pid=") {
+		t.Fatalf("human recovery stderr = %q, want holder diagnostics", stderr)
+	}
+	if strings.Contains(strings.ToLower(stderr), "recovery required") || strings.Contains(stderr, "Transaction ") {
+		t.Fatalf("human recovery stderr = %q, reported misleading recovery wording", stderr)
+	}
+	assertUnchanged(t, indexPath, indexBefore, indexPresent)
+	assertUnchanged(t, worktree, worktreeBefore, worktreePresent)
+	assertUnchanged(t, journal, journalBefore, journalPresent)
 }
 
 func TestRunOnStagedRealRunUsesEffectiveAlternateIndex(t *testing.T) {
@@ -337,7 +462,7 @@ func TestRunOnStagedRealRunUsesEffectiveAlternateIndex(t *testing.T) {
 	runGit(t, dir, "read-tree", "--empty")
 	writeRepoFile(t, dir, "alt.txt", "alt\n")
 	runGit(t, dir, "add", "--", "alt.txt")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"**/*.txt\"]\n      commands: [[git, --version]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"**/*.txt\"]\n      commands: [[git, --version]]\n")
 	result := runCLI(t, dir, configPath, "--json", "run-on-staged")
 	if result.code != cli.ExitOK {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
@@ -373,7 +498,7 @@ func TestRunOnStagedRelativeAlternateIndexMatchesDryRunFromNestedCwd(t *testing.
 	if err := os.MkdirAll(nested, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"**/*.txt\"]\n      commands: [[git, --version]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"**/*.txt\"]\n      commands: [[git, --version]]\n")
 	dry := runCLI(t, nested, configPath, "--json", "--dry-run", "run-on-staged")
 	if dry.code != cli.ExitOK {
 		t.Fatalf("dry exit = %d, stderr=%q", dry.code, dry.err)
@@ -381,7 +506,7 @@ func TestRunOnStagedRelativeAlternateIndexMatchesDryRunFromNestedCwd(t *testing.
 	if alternateAfter, err := os.ReadFile(alternate); err != nil || !bytes.Equal(alternateBefore, alternateAfter) {
 		t.Fatalf("dry-run changed the effective index: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".git", "outgit")); !os.IsNotExist(err) {
+	if _, err := os.Stat(repositoryGitPath(t, dir, ".outflow")); !os.IsNotExist(err) {
 		t.Fatalf("dry-run created transaction state: %v", err)
 	}
 	real := runCLI(t, nested, configPath, "--json", "run-on-staged")
@@ -398,9 +523,326 @@ func TestRunOnStagedRelativeAlternateIndexMatchesDryRunFromNestedCwd(t *testing.
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("default index changed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".git", "outgit", "run-on-staged", "journal.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")); !os.IsNotExist(err) {
 		t.Fatalf("transaction state remains: %v", err)
 	}
+}
+
+func TestRunOnStagedMissingCwd(t *testing.T) {
+	missingCwdFixture := func(t *testing.T) (string, string, string, string, string) {
+		t.Helper()
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "base\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		workdir := filepath.Join(dir, "workdir")
+		if err := os.MkdirAll(workdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(t.TempDir(), "task-started")
+		configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), fmt.Sprintf(`version: 1
+run-on-staged:
+  tasks:
+    - name: probe
+      include: ["a.txt"]
+      cwd: workdir
+      commands: [%s]
+`, pathLimitedHelperCommand(t, "marker", marker)))
+		return dir, configPath, workdir, marker, repositoryGitPath(t, dir, "MERGE_MODE")
+	}
+	backups := func(t *testing.T, runRoot string) []string {
+		t.Helper()
+		matches, err := filepath.Glob(filepath.Join(runRoot, "txn", "*", "index.backup"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return matches
+	}
+	assertMarkerAbsent := func(t *testing.T, marker string) {
+		t.Helper()
+		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("task started with missing cwd: %v", err)
+		}
+	}
+
+	t.Run("initial plan exits two before transaction state or commands", func(t *testing.T) {
+		dir, configPath, workdir, marker, _ := missingCwdFixture(t)
+		if err := os.RemoveAll(workdir); err != nil {
+			t.Fatal(err)
+		}
+		runRoot := repositoryGitPath(t, dir, ".outflow/run-on-staged")
+		journal := filepath.Join(runRoot, "journal.json")
+		before := snapshotRepository(t, dir)
+		for _, args := range [][]string{{"--dry-run", "run-on-staged"}, {"run-on-staged"}} {
+			result := runCLI(t, dir, configPath, args...)
+			if result.code != cli.ExitUsage {
+				t.Fatalf("args %q exit = %d, want %d (%s)", args, result.code, cli.ExitUsage, result.err)
+			}
+			assertMarkerAbsent(t, marker)
+			if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("args %q created a journal: %v", args, err)
+			}
+			if found := backups(t, runRoot); len(found) != 0 {
+				t.Fatalf("args %q created backups: %q", args, found)
+			}
+		}
+		if after := snapshotRepository(t, dir); !bytes.Equal(before, after) {
+			t.Fatal("initial missing-cwd plan changed repository state")
+		}
+	})
+
+	t.Run("cwd removed before under-lock replan", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			unsafe bool
+			want   int
+		}{
+			{name: "verified cleanup", want: cli.ExitUsage},
+			{name: "unproven cleanup", unsafe: true, want: cli.ExitRecovery},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir, configPath, workdir, marker, mergeMode := missingCwdFixture(t)
+				runRoot := repositoryGitPath(t, dir, ".outflow/run-on-staged")
+				journal := filepath.Join(runRoot, "journal.json")
+				trigger := filepath.Join(t.TempDir(), "git-trigger")
+				continuePath := filepath.Join(t.TempDir(), "git-continue")
+				installAppFakeGitMatcher(t, []string{"diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"}, 2, trigger, continuePath)
+				type result struct {
+					code int
+					out  string
+					err  string
+				}
+				done := make(chan result, 1)
+				go func() {
+					r := runCLI(t, dir, configPath, "run-on-staged")
+					done <- result{r.code, r.out, r.err}
+				}()
+				waitForFile(t, trigger)
+				if _, err := os.Stat(journal); err != nil {
+					t.Fatalf("journal missing at replan barrier: %v", err)
+				}
+				if found := backups(t, runRoot); len(found) != 1 {
+					t.Fatalf("backups at replan barrier = %q", found)
+				}
+				if err := os.RemoveAll(workdir); err != nil {
+					t.Fatal(err)
+				}
+				if tc.unsafe {
+					if err := os.WriteFile(mergeMode, []byte("merge\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(continuePath, []byte("continue\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var got result
+				select {
+				case got = <-done:
+				case <-time.After(30 * time.Second):
+					t.Fatal("run-on-staged did not return after replan barrier")
+				}
+				if got.code != tc.want {
+					t.Fatalf("exit = %d, want %d (stderr=%q)", got.code, tc.want, got.err)
+				}
+				assertMarkerAbsent(t, marker)
+				if tc.unsafe {
+					if _, err := os.Stat(journal); err != nil {
+						t.Fatalf("unproven cleanup removed journal: %v", err)
+					}
+					if found := backups(t, runRoot); len(found) != 1 {
+						t.Fatalf("unproven cleanup backups = %q", found)
+					}
+				} else {
+					if _, err := os.Stat(journal); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("verified cleanup retained journal: %v", err)
+					}
+					if found := backups(t, runRoot); len(found) != 0 {
+						t.Fatalf("verified cleanup retained backups: %q", found)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("cwd removed after under-lock replan fails at process startup", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			unsafe bool
+			want   int
+		}{
+			{name: "verified rollback", want: cli.ExitError},
+			{name: "unsafe rollback", unsafe: true, want: cli.ExitRecovery},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir, configPath, workdir, marker, mergeMode := missingCwdFixture(t)
+				runRoot := repositoryGitPath(t, dir, ".outflow/run-on-staged")
+				journal := filepath.Join(runRoot, "journal.json")
+				trigger := filepath.Join(t.TempDir(), "git-trigger")
+				continuePath := filepath.Join(t.TempDir(), "git-continue")
+				installAppFakeGitMatcher(t, []string{"hash-object", "--no-filters", "--", "a.txt"}, 4, trigger, continuePath)
+				type result struct {
+					code int
+					out  string
+					err  string
+				}
+				done := make(chan result, 1)
+				go func() {
+					r := runCLI(t, dir, configPath, "run-on-staged")
+					done <- result{r.code, r.out, r.err}
+				}()
+				waitForFile(t, trigger)
+				if err := os.RemoveAll(workdir); err != nil {
+					t.Fatal(err)
+				}
+				if tc.unsafe {
+					if err := os.WriteFile(mergeMode, []byte("merge\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(continuePath, []byte("continue\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var got result
+				select {
+				case got = <-done:
+				case <-time.After(30 * time.Second):
+					t.Fatal("run-on-staged did not return after startup barrier")
+				}
+				if got.code != tc.want {
+					t.Fatalf("exit = %d, want %d (stderr=%q)", got.code, tc.want, got.err)
+				}
+				assertMarkerAbsent(t, marker)
+				if tc.unsafe {
+					if _, err := os.Stat(journal); err != nil {
+						t.Fatalf("unsafe rollback removed journal: %v", err)
+					}
+					if found := backups(t, runRoot); len(found) != 1 {
+						t.Fatalf("unsafe rollback backups = %q", found)
+					}
+				} else {
+					if _, err := os.Stat(journal); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("verified rollback retained journal: %v", err)
+					}
+					if found := backups(t, runRoot); len(found) != 0 {
+						t.Fatalf("verified rollback retained backups: %q", found)
+					}
+					if data, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(data) != "base\n" {
+						t.Fatalf("matched worktree after rollback = %q, %v", data, err)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestRunOnStagedUnsafeSymlinkCwdIsExitTwo(t *testing.T) {
+	t.Run("configuration validation", func(t *testing.T) {
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "base\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		outside := t.TempDir()
+		relativeTarget := filepath.Join("..", filepath.Base(outside))
+		links := []struct{ name, target string }{
+			{name: "link", target: outside},
+			{name: "relative-link", target: relativeTarget},
+		}
+		journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+		for _, link := range links {
+			if err := os.Symlink(link.target, filepath.Join(dir, link.name)); err != nil {
+				if link.name == "link" {
+					t.Skipf("symlinks are unavailable: %v", err)
+				}
+				t.Fatalf("relative symlink unavailable: %v", err)
+			}
+			configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      cwd: "+link.name+"\n      commands: [[tool]]\n")
+			for _, args := range [][]string{{"--dry-run", "run-on-staged"}, {"run-on-staged"}} {
+				result := runCLI(t, dir, configPath, args...)
+				if result.code != cli.ExitUsage {
+					t.Fatalf("cwd %q args %q exit = %d, want %d (%s)", link.name, args, result.code, cli.ExitUsage, result.err)
+				}
+				if _, err := os.Stat(journal); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("cwd %q args %q created transaction state: %v", link.name, args, err)
+				}
+			}
+		}
+	})
+
+	t.Run("under-lease replan", func(t *testing.T) {
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "base\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		workdir := filepath.Join(dir, "workdir")
+		if err := os.MkdirAll(workdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outside := t.TempDir()
+		relativeTarget := filepath.Join("..", filepath.Base(outside))
+		probe := filepath.Join(dir, "probe-link")
+		if err := os.Symlink(relativeTarget, probe); err != nil {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		if err := os.Remove(probe); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(t.TempDir(), "task-started")
+		configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), fmt.Sprintf(`version: 1
+run-on-staged:
+  tasks:
+    - name: probe
+      include: ["a.txt"]
+      cwd: workdir
+      commands: [%s]
+`, pathLimitedHelperCommand(t, "marker", marker)))
+		runRoot := repositoryGitPath(t, dir, ".outflow/run-on-staged")
+		journal := filepath.Join(runRoot, "journal.json")
+		trigger := filepath.Join(t.TempDir(), "git-trigger")
+		continuePath := filepath.Join(t.TempDir(), "git-continue")
+		installAppFakeGitMatcher(t, []string{"diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"}, 2, trigger, continuePath)
+		type result struct {
+			code int
+			out  string
+			err  string
+		}
+		done := make(chan result, 1)
+		go func() {
+			r := runCLI(t, dir, configPath, "run-on-staged")
+			done <- result{r.code, r.out, r.err}
+		}()
+		waitForFile(t, trigger)
+		if _, err := os.Stat(journal); err != nil {
+			t.Fatalf("journal missing at replan barrier: %v", err)
+		}
+		if err := os.RemoveAll(workdir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(relativeTarget, workdir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(continuePath, []byte("continue\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var got result
+		select {
+		case got = <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatal("run-on-staged did not return after replan barrier")
+		}
+		if got.code != cli.ExitUsage {
+			t.Fatalf("exit = %d, want %d (stderr=%q)", got.code, cli.ExitUsage, got.err)
+		}
+		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("task started with unsafe symlink cwd: %v", err)
+		}
+		if _, err := os.Stat(journal); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("verified cleanup retained journal: %v", err)
+		}
+		matches, err := filepath.Glob(filepath.Join(runRoot, "txn", "*", "index.backup"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(matches) != 0 {
+			t.Fatalf("verified cleanup retained backups: %q", matches)
+		}
+	})
 }
 
 func TestRunOnStagedPlanOperationalFailureIsExitOne(t *testing.T) {
@@ -413,7 +855,7 @@ func TestRunOnStagedPlanOperationalFailureIsExitOne(t *testing.T) {
 	if err := os.Symlink("loop", filepath.Join(dir, "loop")); err != nil {
 		t.Skipf("symlinks are unavailable: %v", err)
 	}
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: loop\n      include: [\"loop/**\"]\n      commands: [[tool, \"{files}\"]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: loop\n      include: [\"loop/**\"]\n      commands: [[tool, \"{files}\"]]\n")
 	result := runCLI(t, dir, configPath, "--dry-run", "run-on-staged")
 	if result.code != cli.ExitError {
 		t.Fatalf("exit = %d, want %d (%s)", result.code, cli.ExitError, result.err)
@@ -424,7 +866,7 @@ func TestRunOnStagedTextQuietAndVerboseOutput(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "src/a.go", "package a\n")
 	runGit(t, dir, "add", "--", "src/a.go")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), runOnStagedConfig)
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), runOnStagedConfig)
 
 	text := runCLI(t, dir, configPath, "--dry-run", "run-on-staged")
 	if text.code != cli.ExitOK {
@@ -504,7 +946,7 @@ func TestRunOnStagedExecuteSurfacesSummaryWriteFailure(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "a.txt", "a\n")
 	runGit(t, dir, "add", "--", "a.txt")
-	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
 	repository, err := gitx.Discover(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
@@ -529,14 +971,21 @@ func TestRunOnStagedRunErrorMapping(t *testing.T) {
 	if !errors.As(invalid, &usage) {
 		t.Fatalf("invalid plan error = %v", invalid)
 	}
-	recovery := runOnStagedRunError(fmt.Errorf("%w: %w", txn.ErrRecoveryRequired, lockx.ErrHeld))
+	recovery := runOnStagedRunError(txn.ErrRecoveryRequired)
 	var recovered *cli.RecoveryError
 	if !errors.As(recovery, &recovered) {
 		t.Fatalf("recovery error = %v", recovery)
 	}
-	held := runOnStagedRunError(lockx.ErrHeld)
-	if !errors.As(held, &recovered) {
-		t.Fatalf("held error = %v", held)
+	combined := runOnStagedRunError(fmt.Errorf("%w: %w", txn.ErrRecoveryRequired, &lockx.HeldError{}))
+	if !errors.Is(combined, lockx.ErrHeld) || !errors.Is(combined, txn.ErrRecoveryRequired) {
+		t.Fatalf("combined error = %v, want both sentinels preserved", combined)
+	}
+	if errors.As(combined, &recovered) {
+		t.Fatalf("combined error = %v, want ErrHeld propagated before recovery wrapping", combined)
+	}
+	held := runOnStagedRunError(&lockx.HeldError{})
+	if !errors.Is(held, lockx.ErrHeld) || errors.As(held, &recovered) {
+		t.Fatalf("held error = %v, want direct lock contention", held)
 	}
 	operational := errors.New("operational")
 	if got := runOnStagedRunError(operational); got != operational {

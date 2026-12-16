@@ -64,7 +64,10 @@ func PostCommit(ctx context.Context, repo gitx.Repository, export string, author
 	}
 	defer func() { _ = t.Close() }()
 	if err := authorize(); err != nil {
-		return recoveryf("%v; preserved journal at %s", err, t.journalPath)
+		if errors.Is(err, lockx.ErrHeld) {
+			return fmt.Errorf("post-commit cleanup authorization: %w; preserved journal at %s", err, t.journalPath)
+		}
+		return fmt.Errorf("%w: %w; preserved journal at %s", ErrRecoveryRequired, err, t.journalPath)
 	}
 	journal, err := readJournal(t.journalPath)
 	if err != nil {
@@ -129,11 +132,11 @@ func openJournalTransaction(ctx context.Context, repo gitx.Repository) (*Transac
 // locateJournalTransaction does not open the lease or read the journal. An
 // absent journal does not create state.
 func locateJournalTransaction(ctx context.Context, repo gitx.Repository) (*Transaction, error) {
-	root := filepath.Join(repo.GitDir, "outgit", "run-on-staged")
+	root := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
 	if err := admitMetadataLayout(repo, root); err != nil {
 		return nil, err
 	}
-	root, err := gitPath(ctx, repo, "outgit/run-on-staged")
+	root, err := gitPath(ctx, repo, ".outflow/run-on-staged")
 	if err != nil {
 		return nil, err
 	}
@@ -164,8 +167,11 @@ func requireRegularJournal(path string, info os.FileInfo, err error) error {
 }
 
 func (t *Transaction) acquireJournalLease() error {
-	lease, err := lockx.Acquire(filepath.Join(filepath.Dir(t.journalPath), "lock"))
+	lease, err := lockx.Acquire(filepath.Join(filepath.Dir(t.journalPath), ".lock"), "outflow run-on-staged")
 	if err != nil {
+		if errors.Is(err, lockx.ErrHeld) {
+			return fmt.Errorf("acquire transaction lease (wait for the holder; do not remove the lock): %w", err)
+		}
 		return fmt.Errorf("%w: acquire transaction lease (wait for the holder; do not remove the lock): %w", ErrRecoveryRequired, err)
 	}
 	t.Lease = lease
@@ -182,6 +188,9 @@ func (t *Transaction) admitJournal(journal Journal) error {
 	}
 	if err := admitMetadataLayout(*t.Repo, dir); err != nil {
 		return err
+	}
+	if journal.PID <= 0 || journal.StartedAt.IsZero() {
+		return recoveryf("journal at %s lacks transaction diagnostics", t.journalPath)
 	}
 	t.Dir = dir
 	t.backupPath = filepath.Join(dir, "index.backup")

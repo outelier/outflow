@@ -1,9 +1,11 @@
 package hooks
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"os"
 	"path/filepath"
@@ -52,6 +54,24 @@ func TestInspectReportsForeignHookWithoutRecord(t *testing.T) {
 func TestWrapperScriptEscapesSingleQuotes(t *testing.T) {
 	if got := shellQuote("''a'b'"); got != "''\\'''\\''a'\\''b'\\'''" {
 		t.Fatalf("invalid POSIX quoting: %q", got)
+	}
+}
+
+func TestWrapperScriptQuotesPathAndNormalizesWindowsSlashes(t *testing.T) {
+	binary := filepath.Join("Program Files", "O'Brien", "outflow")
+	if runtime.GOOS == "windows" {
+		binary = `C:\Program Files\O'Brien\outflow.exe`
+	}
+	got := string(wrapperScript(binary, "pre-commit"))
+	wantPath := filepath.ToSlash(binary)
+	want := "#!/bin/sh\n# managed by outflow; do not edit\nif [ \"${OUTFLOW_SKIP_HOOKS:-}\" = \"1\" ]; then\n  exit 0\nfi\nexec " + shellQuote(wantPath) + " -- hooks run pre-commit \"$@\"\n"
+	if got != want {
+		t.Fatalf("wrapper = %q, want %q", got, want)
+	}
+	if runtime.GOOS == "windows" {
+		if strings.Contains(got, `C:\`) || !strings.Contains(got, `'C:/Program Files/O'\''Brien/outflow.exe'`) {
+			t.Fatalf("Windows wrapper did not normalize and quote the drive path: %q", got)
+		}
 	}
 }
 
@@ -166,7 +186,7 @@ func TestHooksPathPreservesDirectoryWhitespaceAndPhysicalAlias(t *testing.T) {
 	if _, err := (Store{Repo: &repo}).Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err != nil {
 		t.Fatal(err)
 	}
-	registryBytes, err := os.ReadFile(filepath.Join(repo.GitDir, "outgit", "hooks.json"))
+	registryBytes, err := os.ReadFile(filepath.Join(repo.GitDir, ".outflow", "hooks.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +233,7 @@ func TestRejectsInvalidRegistryMetadata(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, _ := testRepository(t)
-			registryDir := filepath.Join(repo.GitDir, "outgit")
+			registryDir := filepath.Join(repo.GitDir, ".outflow")
 			if err := os.MkdirAll(registryDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -233,15 +253,15 @@ func TestRegistryMetadataCollisionsFailClosed(t *testing.T) {
 		name  string
 		setup func(string) error
 	}{
-		{"outgit file", func(path string) error {
-			return os.WriteFile(filepath.Join(path, "outgit"), []byte("not a directory"), 0o600)
+		{"outflow file", func(path string) error {
+			return os.WriteFile(filepath.Join(path, ".outflow"), []byte("not a directory"), 0o600)
 		}},
-		{"hooks registry directory", func(path string) error { return os.MkdirAll(filepath.Join(path, "outgit", "hooks.json"), 0o700) }},
+		{"hooks registry directory", func(path string) error { return os.MkdirAll(filepath.Join(path, ".outflow", "hooks.json"), 0o700) }},
 		{"lock directory", func(path string) error {
-			if err := os.MkdirAll(filepath.Join(path, "outgit"), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(path, ".outflow"), 0o700); err != nil {
 				return err
 			}
-			return os.Mkdir(filepath.Join(path, "outgit", "hooks.lock"), 0o700)
+			return os.Mkdir(filepath.Join(path, ".outflow", ".lock"), 0o700)
 		}},
 	}
 	for _, tc := range cases {
@@ -294,10 +314,10 @@ func TestStatusReportsRegisteredMissingHookAsDrifted(t *testing.T) {
 
 func TestStatusRefusesHeldRegistryLease(t *testing.T) {
 	repo, _ := testRepository(t)
-	if err := os.MkdirAll(filepath.Join(repo.GitDir, "outgit"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(repo.GitDir, ".outflow"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, "outgit", "hooks.lock"))
+	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, ".outflow", ".lock"), "outflow hooks")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +350,7 @@ func TestHooksPathRejectsExternalRootAndMetadataDirectories(t *testing.T) {
 	}
 }
 
-func TestLinkedWorktreeUsesCommonOutgitRegistry(t *testing.T) {
+func TestLinkedWorktreeUsesCommonOutflowRegistry(t *testing.T) {
 	repo, root := testRepository(t)
 	if err := runGit(root, "config", "user.email", "test@example.invalid"); err != nil {
 		t.Fatal(err)
@@ -358,11 +378,11 @@ func TestLinkedWorktreeUsesCommonOutgitRegistry(t *testing.T) {
 	if _, err := (Store{Repo: &linked}).Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err != nil {
 		t.Fatal(err)
 	}
-	commonRegistry := filepath.Join(repo.GitDir, "outgit", "hooks.json")
+	commonRegistry := filepath.Join(repo.GitDir, ".outflow", "hooks.json")
 	if _, err := os.Stat(commonRegistry); err != nil {
 		t.Fatalf("common registry: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(linked.GitDir, "outgit", "hooks.json")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(linked.GitDir, ".outflow", "hooks.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("linked worktree registry stat = %v, want absent", err)
 	}
 }
@@ -382,7 +402,7 @@ func TestRegistryRejectsStrictMalformedShapes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, _ := testRepository(t)
-			registryDir := filepath.Join(repo.GitDir, "outgit")
+			registryDir := filepath.Join(repo.GitDir, ".outflow")
 			if err := os.MkdirAll(registryDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -448,10 +468,10 @@ func TestResolveHooksPathChecksBothGitSpellings(t *testing.T) {
 	}
 }
 
-func TestRegistryRejectsLinkedOutgitDirectory(t *testing.T) {
+func TestRegistryRejectsLinkedOutflowDirectory(t *testing.T) {
 	repo, _ := testRepository(t)
 	target := t.TempDir()
-	if err := os.Symlink(target, filepath.Join(repo.GitDir, "outgit")); err != nil {
+	if err := os.Symlink(target, filepath.Join(repo.GitDir, ".outflow")); err != nil {
 		t.Skipf("directory symlinks unavailable: %v", err)
 	}
 	if _, err := (Store{Repo: &repo}).Status(t.Context()); err == nil || !strings.Contains(err.Error(), "unsafe hook registry directory") {
@@ -590,19 +610,388 @@ func TestStoreRejectsNilRepoAndRelativeBinary(t *testing.T) {
 	}
 }
 
-func TestPreviewRegisteredListsRecordsAndReportsFailures(t *testing.T) {
-	t.Run("records", func(t *testing.T) {
+func linkedWorktreeFixture(t *testing.T) (gitx.Repository, gitx.Repository) {
+	t.Helper()
+	repo, root := testRepository(t)
+	if err := runGit(root, "config", "user.email", "test@example.invalid"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(root, "config", "user.name", "Test User"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "tracked"), []byte("tracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(root, "add", "tracked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(root, "commit", "--quiet", "-m", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	linkedRoot := filepath.Join(t.TempDir(), "linked")
+	if err := runGit(root, "worktree", "add", "--detach", linkedRoot, "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	linked, err := gitx.Discover(t.Context(), linkedRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo, linked
+}
+
+func writeHookFixture(t *testing.T, path string, data []byte, mode os.FileMode) os.FileInfo {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func requireHookFixtureUnchanged(t *testing.T, path string, data []byte, mode os.FileMode, before os.FileInfo) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, info) || !bytes.Equal(got, data) {
+		t.Fatalf("hook %s was changed or replaced", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != mode {
+		t.Fatalf("hook %s mode = %o, want %o", path, info.Mode().Perm(), mode)
+	}
+}
+
+func TestRegistryLocations(t *testing.T) {
+	t.Run("common registry and lock", func(t *testing.T) {
 		repo, _ := testRepository(t)
-		store := Store{Repo: &repo}
-		if _, err := store.Install(t.Context(), []string{"pre-push", "pre-commit"}, testBinary(t), false); err != nil {
+		if _, err := (Store{Repo: &repo}).Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err != nil {
 			t.Fatal(err)
 		}
-		names, err := store.PreviewRegistered(t.Context())
+		if _, err := os.Stat(filepath.Join(repo.GitDir, ".outflow", "hooks.json")); err != nil {
+			t.Fatalf("registry: %v", err)
+		}
+		lockPath := filepath.Join(repo.GitDir, ".outflow", ".lock")
+		info, err := os.Lstat(lockPath)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("lock = %v, %v", info, err)
+		}
+		lockData, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var owner lockx.Owner
+		if err := json.Unmarshal(lockData, &owner); err != nil {
+			t.Fatalf("lock metadata: %v", err)
+		}
+		hostname, err := os.Hostname()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner.PID != os.Getpid() {
+			t.Fatalf("lock PID = %d, want %d", owner.PID, os.Getpid())
+		}
+		if owner.Command != "outflow hooks" {
+			t.Fatalf("lock command = %q, want %q", owner.Command, "outflow hooks")
+		}
+		if owner.StartedAt.IsZero() {
+			t.Fatal("lock started_at is zero")
+		}
+		if owner.Hostname != hostname {
+			t.Fatalf("lock hostname = %q, want %q", owner.Hostname, hostname)
+		}
+		if _, err := os.Stat(filepath.Join(repo.GitDir, "outflow")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy registry path: %v", err)
+		}
+	})
+
+	t.Run("shared across linked worktrees", func(t *testing.T) {
+		repo, linked := linkedWorktreeFixture(t)
+		if _, err := (Store{Repo: &linked}).Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err != nil {
+			t.Fatal(err)
+		}
+		commonDir := filepath.Join(repo.GitDir, ".outflow")
+		if _, err := os.Stat(filepath.Join(commonDir, "hooks.json")); err != nil {
+			t.Fatalf("common registry: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(commonDir, ".lock")); err != nil {
+			t.Fatalf("common lock: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(linked.GitDir, ".outflow")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("linked worktree metadata stat = %v, want absent", err)
+		}
+		statuses, err := (Store{Repo: &repo}).Status(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statuses) != 1 || !statuses[0].Owned {
+			t.Fatalf("root status = %#v, want owned", statuses)
+		}
+		lease, err := lockx.Acquire(filepath.Join(commonDir, ".lock"), "outflow hooks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lease.Close() }()
+		if _, err := (Store{Repo: &linked}).Status(t.Context()); !errors.Is(err, lockx.ErrHeld) {
+			t.Fatalf("linked status error = %v, want lockx.ErrHeld", err)
+		}
+	})
+
+	t.Run("malformed registry refuses without changing hooks", func(t *testing.T) {
+		repo, _ := testRepository(t)
+		registryPath := filepath.Join(repo.GitDir, ".outflow", "hooks.json")
+		if err := os.MkdirAll(filepath.Dir(registryPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		malformed := []byte(`{"schema_version":2,"hooks":{}}`)
+		if err := os.WriteFile(registryPath, malformed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hookPath := filepath.Join(repo.GitDir, "hooks", "pre-commit")
+		hookData := []byte("#!/bin/sh\nforeign\n")
+		before := writeHookFixture(t, hookPath, hookData, 0o750)
+		if _, err := (Store{Repo: &repo}).Status(t.Context()); err == nil {
+			t.Fatal("status accepted malformed registry")
+		}
+		if _, err := (Store{Repo: &repo}).Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err == nil {
+			t.Fatal("install accepted malformed registry")
+		}
+		requireHookFixtureUnchanged(t, hookPath, hookData, 0o750, before)
+		gotRegistry, err := os.ReadFile(registryPath)
+		if err != nil || !bytes.Equal(gotRegistry, malformed) {
+			t.Fatalf("malformed registry changed: %v", err)
+		}
+	})
+
+	t.Run("unsafe and symlinked paths", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			make func(t *testing.T, repo gitx.Repository)
+		}{
+			{"linked directory", func(t *testing.T, repo gitx.Repository) {
+				target := t.TempDir()
+				if err := os.Symlink(target, filepath.Join(repo.GitDir, ".outflow")); err != nil {
+					t.Skipf("directory symlinks unavailable: %v", err)
+				}
+				t.Cleanup(func() {
+					entries, err := os.ReadDir(target)
+					if err != nil || len(entries) != 0 {
+						t.Errorf("linked directory target modified: %v, %v", entries, err)
+					}
+				})
+			}},
+			{"linked registry file", func(t *testing.T, repo gitx.Repository) {
+				dir := filepath.Join(repo.GitDir, ".outflow")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				target := filepath.Join(t.TempDir(), "hooks.json")
+				data := []byte(`{"schema_version":1,"hooks":{}}`)
+				if err := os.WriteFile(target, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, "hooks.json")); err != nil {
+					t.Skipf("file symlinks unavailable: %v", err)
+				}
+				t.Cleanup(func() {
+					got, err := os.ReadFile(target)
+					if err != nil || !bytes.Equal(got, data) {
+						t.Errorf("registry symlink target changed: %v", err)
+					}
+				})
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, _ := testRepository(t)
+				hookPath := filepath.Join(repo.GitDir, "hooks", "pre-commit")
+				hookData := []byte("#!/bin/sh\nforeign\n")
+				before := writeHookFixture(t, hookPath, hookData, 0o750)
+				tc.make(t, repo)
+				if _, err := (Store{Repo: &repo}).Status(t.Context()); err == nil {
+					t.Fatal("status accepted unsafe registry path")
+				}
+				if _, err := (Store{Repo: &repo}).Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err == nil {
+					t.Fatal("install accepted unsafe registry path")
+				}
+				requireHookFixtureUnchanged(t, hookPath, hookData, 0o750, before)
+			})
+		}
+	})
+
+	t.Run("foreign and drifted wrappers remain untouched", func(t *testing.T) {
+		t.Run("foreign", func(t *testing.T) {
+			repo, _ := testRepository(t)
+			hookPath := filepath.Join(repo.GitDir, "hooks", "pre-commit")
+			foreign := []byte("#!/bin/sh\nforeign\n")
+			before := writeHookFixture(t, hookPath, foreign, 0o750)
+			if _, err := (Store{Repo: &repo}).Status(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (Store{Repo: &repo}).Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err == nil || !strings.Contains(err.Error(), "foreign") {
+				t.Fatalf("foreign install error = %v", err)
+			}
+			requireHookFixtureUnchanged(t, hookPath, foreign, 0o750, before)
+		})
+		t.Run("drifted", func(t *testing.T) {
+			repo, _ := testRepository(t)
+			store := Store{Repo: &repo}
+			if _, err := store.Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err != nil {
+				t.Fatal(err)
+			}
+			hookPath := filepath.Join(repo.GitDir, "hooks", "pre-commit")
+			drifted := []byte("#!/bin/sh\ndrifted\n")
+			before := writeHookFixture(t, hookPath, drifted, 0o700)
+			registryPath := filepath.Join(repo.GitDir, ".outflow", "hooks.json")
+			registryBefore, err := os.ReadFile(registryPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Install(t.Context(), []string{"pre-commit"}, testBinary(t), false); err == nil || !strings.Contains(err.Error(), "drifted") {
+				t.Fatalf("drifted install error = %v", err)
+			}
+			if _, err := store.Uninstall(t.Context(), []string{"pre-commit"}); err == nil || !strings.Contains(err.Error(), "drifted") {
+				t.Fatalf("drifted uninstall error = %v", err)
+			}
+			requireHookFixtureUnchanged(t, hookPath, drifted, 0o700, before)
+			registryAfter, err := os.ReadFile(registryPath)
+			if err != nil || !bytes.Equal(registryBefore, registryAfter) {
+				t.Fatalf("drifted registry changed: %v", err)
+			}
+		})
+	})
+}
+
+func TestPreviewRegistered(t *testing.T) {
+	registryJSON := func(t *testing.T, hooksPath string, names ...string) []byte {
+		t.Helper()
+		hooks := make(map[string]Record, len(names))
+		for _, name := range names {
+			hooks[name] = Record{
+				SHA256:      strings.Repeat("0", 64),
+				InstalledAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+				HooksPath:   hooksPath,
+				Configured:  true,
+			}
+		}
+		data, err := json.Marshal(Registry{SchemaVersion: 1, Hooks: hooks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	writeRegistry := func(t *testing.T, repo gitx.Repository, data []byte) string {
+		t.Helper()
+		dir := filepath.Join(repo.GitDir, ".outflow")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "hooks.json")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("reads sorted names without lease or writes", func(t *testing.T) {
+		repo, _ := testRepository(t)
+		registryPath := writeRegistry(t, repo, registryJSON(t, filepath.Join(repo.GitDir, "hooks"), "pre-push", "pre-commit"))
+		before, err := os.ReadFile(registryPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names, err := (Store{Repo: &repo}).PreviewRegistered(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(names, []string{"pre-commit", "pre-push"}) {
 			t.Fatalf("PreviewRegistered() = %v, want sorted recorded hooks", names)
+		}
+		entries, err := os.ReadDir(filepath.Join(repo.GitDir, ".outflow"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "hooks.json" {
+			t.Fatalf("preview wrote metadata: %v", entries)
+		}
+		after, err := os.ReadFile(registryPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("preview changed registry bytes")
+		}
+		if _, err := os.Stat(filepath.Join(repo.GitDir, "outflow")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy registry path: %v", err)
+		}
+	})
+
+	t.Run("ignores held lease", func(t *testing.T) {
+		repo, _ := testRepository(t)
+		writeRegistry(t, repo, registryJSON(t, filepath.Join(repo.GitDir, "hooks"), "pre-commit"))
+		lockPath := filepath.Join(repo.GitDir, ".outflow", ".lock")
+		lease, err := lockx.Acquire(lockPath, "outflow hooks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lease.Close() }()
+		names, err := (Store{Repo: &repo}).PreviewRegistered(t.Context())
+		if err != nil || !slices.Equal(names, []string{"pre-commit"}) {
+			t.Fatalf("PreviewRegistered() = %v, %v", names, err)
+		}
+	})
+
+	t.Run("absent registry creates no directory", func(t *testing.T) {
+		repo, _ := testRepository(t)
+		names, err := (Store{Repo: &repo}).PreviewRegistered(t.Context())
+		if err != nil || len(names) != 0 {
+			t.Fatalf("PreviewRegistered() = %v, %v", names, err)
+		}
+		if _, err := os.Stat(filepath.Join(repo.GitDir, ".outflow")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("preview created metadata directory: %v", err)
+		}
+	})
+
+	t.Run("linked worktree reads common registry", func(t *testing.T) {
+		repo, linked := linkedWorktreeFixture(t)
+		writeRegistry(t, repo, registryJSON(t, filepath.Join(repo.GitDir, "hooks"), "pre-push", "pre-commit"))
+		names, err := (Store{Repo: &linked}).PreviewRegistered(t.Context())
+		if err != nil || !slices.Equal(names, []string{"pre-commit", "pre-push"}) {
+			t.Fatalf("PreviewRegistered() = %v, %v", names, err)
+		}
+		if _, err := os.Stat(filepath.Join(linked.GitDir, ".outflow")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("linked worktree metadata stat = %v, want absent", err)
+		}
+	})
+
+	t.Run("invalid registry refused without writes", func(t *testing.T) {
+		repo, _ := testRepository(t)
+		registryPath := writeRegistry(t, repo, []byte(`{"schema_version":2,"hooks":{}}`))
+		before, err := os.ReadFile(registryPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (Store{Repo: &repo}).PreviewRegistered(t.Context()); err == nil || !strings.Contains(err.Error(), "invalid hook registry") {
+			t.Fatalf("PreviewRegistered() error = %v, want invalid registry", err)
+		}
+		after, err := os.ReadFile(registryPath)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("invalid preview changed registry: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(repo.GitDir, ".outflow", ".lock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("preview acquired lease: %v", err)
 		}
 	})
 
@@ -623,25 +1012,11 @@ func TestPreviewRegisteredListsRecordsAndReportsFailures(t *testing.T) {
 
 	t.Run("unsafe registry directory", func(t *testing.T) {
 		repo, _ := testRepository(t)
-		if err := os.WriteFile(filepath.Join(repo.GitDir, "outgit"), []byte("not a directory"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(repo.GitDir, ".outflow"), []byte("not a directory"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := (Store{Repo: &repo}).PreviewRegistered(t.Context()); err == nil || !strings.Contains(err.Error(), "unsafe hook registry directory") {
 			t.Fatalf("PreviewRegistered() error = %v, want unsafe registry directory", err)
-		}
-	})
-
-	t.Run("invalid registry", func(t *testing.T) {
-		repo, _ := testRepository(t)
-		registryDir := filepath.Join(repo.GitDir, "outgit")
-		if err := os.MkdirAll(registryDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(registryDir, "hooks.json"), []byte(`{"schema_version":2,"hooks":{}}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := (Store{Repo: &repo}).PreviewRegistered(t.Context()); err == nil || !strings.Contains(err.Error(), "invalid hook registry") {
-			t.Fatalf("PreviewRegistered() error = %v, want invalid registry", err)
 		}
 	})
 }
@@ -651,7 +1026,7 @@ func TestRegistryPathInCommonValidatesPhysicalDirectory(t *testing.T) {
 		t.Fatalf("missing common directory: %v", err)
 	}
 	common := t.TempDir()
-	if err := os.WriteFile(filepath.Join(common, "outgit"), []byte("not a directory"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(common, ".outflow"), []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := registryPathInCommon(common); err == nil || !strings.Contains(err.Error(), "unsafe hook registry directory") {
@@ -663,7 +1038,7 @@ func TestRegistryPathInCommonValidatesPhysicalDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := registryPathInCommon(valid)
-	if err != nil || !samePath(got, filepath.Join(physical, "outgit", "hooks.json")) {
+	if err != nil || !samePath(got, filepath.Join(physical, ".outflow", "hooks.json")) {
 		t.Fatalf("registry path = %q, %v", got, err)
 	}
 }
@@ -691,10 +1066,10 @@ func TestInspectManyReportsHooksInOrderUnderOneLease(t *testing.T) {
 
 func TestInspectManyRefusesHeldRegistryLease(t *testing.T) {
 	repo, _ := testRepository(t)
-	if err := os.MkdirAll(filepath.Join(repo.GitDir, "outgit"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(repo.GitDir, ".outflow"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, "outgit", "hooks.lock"))
+	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, ".outflow", ".lock"), "outflow hooks")
 	if err != nil {
 		t.Fatal(err)
 	}

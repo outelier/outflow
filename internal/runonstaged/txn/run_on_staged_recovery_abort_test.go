@@ -23,7 +23,7 @@ func verifiedAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal)
 		t.Fatal(err)
 	}
 	t.Setenv("GIT_INDEX_FILE", temp)
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "1")
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
 	tx, err := Begin(t.Context(), repo, "just-aborted")
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func verifiedAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal)
 		}
 	}
 	t.Setenv("GIT_INDEX_FILE", repo.IndexPath)
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "")
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
 	if err := os.Remove(temp); err != nil {
 		t.Fatal(err)
 	}

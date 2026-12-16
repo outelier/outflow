@@ -20,7 +20,7 @@ func TestRecoverNoopWithoutJournal(t *testing.T) {
 			t.Fatalf("Recover(no journal) = %+v, %v", result, err)
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(repo.GitDir, "outgit")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(repo.GitDir, ".outflow")); !os.IsNotExist(err) {
 		t.Fatalf("no-op created transaction state: %v", err)
 	}
 }
@@ -111,7 +111,7 @@ func TestRecoverRefusesForeignIndexChange(t *testing.T) {
 func TestRecoverDryRunNeverCreatesLease(t *testing.T) {
 	parallelLeaseTest(t)
 	root, repo, tx := interruptedRestage(t)
-	lock := filepath.Join(filepath.Dir(tx.journalPath), "lock")
+	lock := filepath.Join(filepath.Dir(tx.journalPath), ".lock")
 	if err := os.Remove(lock); err != nil {
 		t.Fatal(err)
 	}
@@ -132,8 +132,8 @@ func TestRecoverDryRunNeverCreatesLease(t *testing.T) {
 func TestRecoverRefusesLiveLease(t *testing.T) {
 	parallelLeaseTest(t)
 	_, repo, tx := interruptedRestage(t)
-	lock := filepath.Join(filepath.Dir(tx.journalPath), "lock")
-	lease, err := lockx.Acquire(lock)
+	lock := filepath.Join(filepath.Dir(tx.journalPath), ".lock")
+	lease, err := lockx.Acquire(lock, "outflow run-on-staged")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,8 +142,11 @@ func TestRecoverRefusesLiveLease(t *testing.T) {
 		t.Fatalf("dry run tried to acquire or probe the live lease: %+v, %v", got, err)
 	}
 	got, err := Recover(t.Context(), repo, false)
-	if !errors.Is(err, lockx.ErrHeld) || got.State != "required" {
-		t.Fatalf("live lease = %+v, %v", got, err)
+	if !errors.Is(err, lockx.ErrHeld) || errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+		t.Fatalf("live lease = %+v, %v, want direct lock contention", got, err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "recovery required") {
+		t.Fatalf("live lease error = %q, reported misleading recovery wording", err)
 	}
 	if _, err := os.Stat(lock); err != nil {
 		t.Fatalf("lock removed or changed: %v", err)
@@ -168,6 +171,85 @@ func TestRecoverCleansUpAfterProvenNoMutation(t *testing.T) {
 	}
 	if _, err := os.Stat(tx.journalPath); !os.IsNotExist(err) {
 		t.Fatalf("journal was not removed: %v", err)
+	}
+}
+
+func committedJournalForRole(t *testing.T, role string) (gitx.Repository, *Transaction) {
+	t.Helper()
+	parallelLeaseTest(t)
+	root, repo := testRepo(t)
+	writeTestFile(t, root, "a.txt", "a\n")
+	stage(t, repo, "a.txt")
+	tx, err := Begin(t.Context(), repo, "committed-role")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) {
+		j.Phase = PhaseCommitted
+		j.IndexRole = role
+	})
+	return repo, tx
+}
+
+func TestRecoverCommittedJournalIndexRole(t *testing.T) {
+	t.Run("invalid_role_preserves_evidence_real_and_dry", func(t *testing.T) {
+		repo, tx := committedJournalForRole(t, "unsupported-role")
+		journalBefore := fileBytes(t, tx.journalPath)
+		backupBefore := fileBytes(t, tx.backupPath)
+		for _, dry := range []bool{true, false} {
+			got, err := Recover(t.Context(), repo, dry)
+			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+				t.Fatalf("committed invalid role (dry=%t) = %+v, %v; want recovery required", dry, got, err)
+			}
+			if !strings.Contains(err.Error(), "index_role") {
+				t.Fatalf("committed invalid role error = %v, want index_role refusal", err)
+			}
+		}
+		if got := fileBytes(t, tx.journalPath); !bytes.Equal(got, journalBefore) {
+			t.Fatal("invalid-role refusal changed the journal")
+		}
+		if got := fileBytes(t, tx.backupPath); !bytes.Equal(got, backupBefore) {
+			t.Fatal("invalid-role refusal changed the index backup")
+		}
+	})
+
+	for _, role := range []string{IndexReal, IndexAlternateStandalone, IndexTemporaryCommit} {
+		t.Run("valid_"+role+"_cleans_without_revalidation", func(t *testing.T) {
+			repo, tx := committedJournalForRole(t, role)
+			if err := os.WriteFile(repo.IndexPath+".lock", []byte("active Git writer\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Remove(repo.IndexPath + ".lock") })
+			writeTestFile(t, tx.Root, "a.txt", "foreign worktree\n")
+			mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) {
+				j.Original.IndexPath = filepath.Join(t.TempDir(), "missing-index")
+				j.Original.Head = strings.Repeat("0", 40)
+			})
+			before := fileBytes(t, tx.journalPath)
+			got, err := Recover(t.Context(), repo, true)
+			if err != nil || got.State != "committed" || got.Journal != tx.journalPath {
+				t.Fatalf("committed dry recovery role %q = %+v, %v", role, got, err)
+			}
+			if !bytes.Equal(before, fileBytes(t, tx.journalPath)) {
+				t.Fatal("committed dry recovery changed the journal")
+			}
+			got, err = Recover(t.Context(), repo, false)
+			if err != nil || got.State != "committed" || got.Journal != tx.journalPath {
+				t.Fatalf("committed real recovery role %q = %+v, %v", role, got, err)
+			}
+			if _, err := os.Lstat(tx.journalPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("committed real recovery kept the journal: %v", err)
+			}
+			if _, err := os.Lstat(tx.Dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("committed real recovery kept the transaction directory: %v", err)
+			}
+			if _, err := os.Lstat(repo.IndexPath + ".lock"); err != nil {
+				t.Fatalf("committed recovery touched Git's index lock: %v", err)
+			}
+		})
 	}
 }
 

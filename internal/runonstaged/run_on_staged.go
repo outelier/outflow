@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 // cleanupTimeout bounds the cleanup work (observation and rollback) that must

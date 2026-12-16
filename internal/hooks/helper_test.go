@@ -13,11 +13,11 @@ import (
 // dispatcher and the generated wrapper run a real cross-platform subprocess
 // without relying on Unix-only shell utilities for the direct-dispatch tests.
 const (
-	helperFlag       = "OUTGIT_HOOK_HELPER"
-	helperArgsFile   = "OUTGIT_HELPER_ARGS"
-	helperStdoutText = "OUTGIT_HELPER_STDOUT"
-	helperStderrText = "OUTGIT_HELPER_STDERR"
-	helperExit       = "OUTGIT_HELPER_EXIT"
+	helperFlag       = "OUTFLOW_HOOK_HELPER"
+	helperArgsFile   = "OUTFLOW_HELPER_ARGS"
+	helperStdoutText = "OUTFLOW_HELPER_STDOUT"
+	helperStderrText = "OUTFLOW_HELPER_STDERR"
+	helperExit       = "OUTFLOW_HELPER_EXIT"
 )
 
 // TestHelperProcess is not a normal test. It acts as the child process used by

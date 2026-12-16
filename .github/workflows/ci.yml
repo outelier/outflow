@@ -12,5 +12,5 @@ jobs:
   quality:
     uses: outelier/core/.github/workflows/reusable-go-ci.yml@v0
     with:
-      go-version: "1.27.4"
-      core-ref: v0.1.0
+      go-version: "1.27.5"
+      core-ref: v0.1.1

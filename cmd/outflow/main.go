@@ -3,14 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"os"
 	"slices"
 
 	"github.com/outelier/core/cli"
-	"github.com/outelier/outgit/internal/app"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/app"
+	"github.com/outelier/outflow/internal/config"
 )
 
 var version = "devel"
@@ -52,21 +51,16 @@ func runCommand(ctx context.Context, args []string, streams cli.Streams, app cli
 }
 
 func writeJSONError(out io.Writer, code int) {
-	kind, message := "operational", "command failed"
+	envelope := "{\"schema_version\":1,\"error\":{\"kind\":\"operational\",\"message\":\"command failed\"}}\n"
 	switch code {
 	case cli.ExitUsage:
-		kind, message = "usage", "invalid command usage"
+		envelope = "{\"schema_version\":1,\"error\":{\"kind\":\"usage\",\"message\":\"invalid command usage\"}}\n"
 	case cli.ExitRecovery:
-		kind, message = "recovery_required", "recovery required"
+		envelope = "{\"schema_version\":1,\"error\":{\"kind\":\"recovery_required\",\"message\":\"recovery required\"}}\n"
+	case cli.ExitLock:
+		envelope = "{\"schema_version\":1,\"error\":{\"kind\":\"lock_held\",\"message\":\"lock held\"}}\n"
 	}
-	type detail struct {
-		Kind    string `json:"kind"`
-		Message string `json:"message"`
-	}
-	_ = json.NewEncoder(out).Encode(struct {
-		SchemaVersion int    `json:"schema_version"`
-		Error         detail `json:"error"`
-	}{SchemaVersion: 1, Error: detail{Kind: kind, Message: message}})
+	_, _ = io.WriteString(out, envelope)
 }
 
 // installedHookInvocation recognizes only the exact wrapper prefix. There is no

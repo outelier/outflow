@@ -12,19 +12,19 @@ import (
 )
 
 const (
-	// hookMarkerEnv names the environment variable the Outgit pre-commit
+	// hookMarkerEnv names the environment variable the Outflow pre-commit
 	// hook uses to mark a process that runs inside its staging environment.
-	hookMarkerEnv = "OUTGIT_INTERNAL_PRE_COMMIT"
+	hookMarkerEnv = "OUTFLOW_INTERNAL_PRE_COMMIT"
 
 	// isolatedEnv marks a process whose Git environment has already been
 	// isolated. Fixture re-execs inherit it, so a child never discards
 	// variables the fixture set deliberately.
-	isolatedEnv = "OUTGIT_TEST_GIT_ENVIRONMENT_ISOLATED"
+	isolatedEnv = "OUTFLOW_TEST_GIT_ENVIRONMENT_ISOLATED"
 
 	// fixtureIdentityName and fixtureIdentityEmail give every fixture
 	// repository the commit identity a fresh CI runner does not provide.
-	fixtureIdentityName  = "Outgit Test Fixture"
-	fixtureIdentityEmail = "fixture@outgit.invalid"
+	fixtureIdentityName  = "Outflow Test Fixture"
+	fixtureIdentityEmail = "fixture@outflow.invalid"
 )
 
 // Init creates a disposable Git repository with a fixture commit identity and
@@ -46,7 +46,7 @@ func setRepositoryConfig(ctx context.Context, path, key, value string) error {
 }
 
 // IsolateHookEnvironment removes Git's repository-local environment
-// variables from the current process when the Outgit pre-commit hook invoked
+// variables from the current process when the Outflow pre-commit hook invoked
 // it. The hook exports variables such as GIT_INDEX_FILE that point at the
 // hook's disposable staging index; tests that create their own repositories
 // would otherwise operate on that index instead. Outside the hook this is a

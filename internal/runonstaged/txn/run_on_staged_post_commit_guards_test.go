@@ -15,6 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/outelier/core/lockx"
 )
 
 func TestPostCommitJournalProbeFailures(t *testing.T) {
@@ -25,7 +28,7 @@ func TestPostCommitJournalProbeFailures(t *testing.T) {
 			authorize := postCommitAllow
 			switch step {
 			case "resolved_root":
-				installFakeGit(t, "path", fakeGitCommand("--git-path", "outgit/run-on-staged"), map[string]string{fakeGitPathOutputEnv: t.TempDir()})
+				installFakeGit(t, "path", fakeGitCommand("--git-path", ".outflow/run-on-staged"), map[string]string{fakeGitPathOutputEnv: t.TempDir()})
 			case "stranded":
 				if err := os.Remove(f.JournalPath); err != nil {
 					t.Fatal(err)
@@ -143,6 +146,22 @@ func TestPostCommitGuardAuthorizeRefusal(t *testing.T) {
 	}
 }
 
+func TestPostCommitGuardAuthorizeHeldContention(t *testing.T) {
+	t.Parallel()
+	f := newPostCommitFixture(t)
+	index := fileBytes(t, f.Destination)
+	journal := fileBytes(t, f.JournalPath)
+
+	err := PostCommit(context.Background(), f.Repo, ".git/index", func() error { return &lockx.HeldError{} })
+	if !errors.Is(err, lockx.ErrHeld) || errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("authorization contention = %v, want direct lockx.ErrHeld", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "recovery required") {
+		t.Fatalf("authorization contention = %q, reported misleading recovery wording", err)
+	}
+	requirePostCommitGuardPreserved(t, f, index, journal)
+}
+
 func TestPostCommitGuardRejectsUnreadableJournal(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -237,6 +256,31 @@ func TestPostCommitGuardRejectsMismatchedJournalIdentity(t *testing.T) {
 
 		requirePostCommitGuardPreserved(t, f, index, journal)
 	})
+}
+
+func TestPostCommitGuardRejectsInvalidJournalDiagnostics(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		mutate func(*Journal)
+	}{
+		{"missing_pid", func(j *Journal) { j.PID = 0 }},
+		{"negative_pid", func(j *Journal) { j.PID = -1 }},
+		{"missing_start", func(j *Journal) { j.StartedAt = time.Time{} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPostCommitFixture(t)
+			mutatePostCommitGuardJournal(t, f, tc.mutate)
+			index := fileBytes(t, f.Destination)
+			journal := fileBytes(t, f.JournalPath)
+
+			err := PostCommit(context.Background(), f.Repo, ".git/index", postCommitAllow)
+			requirePostCommitError(t, err, "lacks transaction diagnostics")
+
+			requirePostCommitGuardPreserved(t, f, index, journal)
+		})
+	}
 }
 
 func TestPostCommitGuardRejectsWrongJournalPhase(t *testing.T) {
@@ -339,15 +383,15 @@ func TestPostCommitGuardRecordedDestination(t *testing.T) {
 
 func TestOpenJournalTransactionGuardMetadataLayout(t *testing.T) {
 	t.Parallel()
-	t.Run("escaped_outgit_symlink", func(t *testing.T) {
+	t.Run("escaped_outflow_symlink", func(t *testing.T) {
 		requireSymlinks(t)
 		f := newPostCommitFixture(t)
-		outgit := filepath.Join(f.Repo.GitDir, "outgit")
-		realOutgit := filepath.Join(t.TempDir(), "outgit-real")
-		if err := os.Rename(outgit, realOutgit); err != nil {
+		outflow := filepath.Join(f.Repo.GitDir, ".outflow")
+		realOutflow := filepath.Join(t.TempDir(), "outflow-real")
+		if err := os.Rename(outflow, realOutflow); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(realOutgit, outgit); err != nil {
+		if err := os.Symlink(realOutflow, outflow); err != nil {
 			t.Fatal(err)
 		}
 		index := fileBytes(t, f.Destination)
@@ -405,7 +449,7 @@ func TestOpenJournalTransactionGuardJournalShape(t *testing.T) {
 
 	t.Run("lock_path_is_directory", func(t *testing.T) {
 		f := newPostCommitFixture(t)
-		lockPath := filepath.Join(filepath.Dir(f.JournalPath), "lock")
+		lockPath := filepath.Join(filepath.Dir(f.JournalPath), ".lock")
 		if err := os.Mkdir(lockPath, 0o755); err != nil {
 			t.Fatal(err)
 		}

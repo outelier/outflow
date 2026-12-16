@@ -10,7 +10,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
 func TestRunRefusesTaskThatEmptiesStagedSelection(t *testing.T) {
@@ -39,7 +39,7 @@ func TestRunRefusesTaskThatEmptiesStagedSelection(t *testing.T) {
 	if got := indexOIDAt(t, repo, repo.IndexPath, "a.txt"); got != beforeOID {
 		t.Fatalf("index OID = %q, want the original staged %q", got, beforeOID)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if entries := transactionEntries(t, repo); len(entries) != 0 {
 		t.Fatalf("transaction directories remain: %v", entries)
 	}

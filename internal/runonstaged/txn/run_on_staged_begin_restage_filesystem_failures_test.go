@@ -45,7 +45,7 @@ func TestBeginRejectsJournalInspectionFailure(t *testing.T) {
 	indexBefore := fileSHA(t, repo.IndexPath)
 	overlong := filepath.Join(filepath.Dir(journal), strings.Repeat("j", 256))
 	installFakeGit(t, "path",
-		fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", "outgit/run-on-staged/journal.json"),
+		fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", ".outflow/run-on-staged/journal.json"),
 		map[string]string{fakeGitPathOutputEnv: overlong})
 
 	tx, err := Begin(context.Background(), repo, "begin-journal-inspection")

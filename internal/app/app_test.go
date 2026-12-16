@@ -1,30 +1,34 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/outelier/core/cli"
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/lockx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/hooks"
-	"github.com/outelier/outgit/internal/testgit"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/hooks"
+	"github.com/outelier/outflow/internal/testgit"
 )
 
-func TestNewIdentifiesOutgit(t *testing.T) {
+func TestNewIdentifiesOutflow(t *testing.T) {
 	a := New("1.2.3")
-	if a.Name() != "outgit" || a.Version() != "1.2.3" || a.ConfigStem() != "outgit" {
+	if a.Name() != "outflow" || a.Version() != "1.2.3" || a.ConfigStem() != "outflow" {
 		t.Fatalf("app identity = %q %q %q", a.Name(), a.Version(), a.ConfigStem())
 	}
 	if len(a.StarterConfig()) == 0 || !bytes.Contains(a.StarterConfig(), []byte("#")) {
@@ -208,10 +212,10 @@ func TestRealCLIDryRunEmptyJSONUsesEmptyArray(t *testing.T) {
 
 func TestHooksStatusStoreFailureIsOperational(t *testing.T) {
 	dir := initRepository(t)
-	if err := os.MkdirAll(filepath.Join(dir, ".git", "outgit"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, ".git", ".outflow"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".git", "outgit", "hooks.json"), []byte("not json\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".git", ".outflow", "hooks.json"), []byte("not json\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	err := New("devel").Run(context.Background(), cli.Invocation{CWD: dir, Args: []string{"hooks", "status"}})
@@ -248,17 +252,20 @@ func TestRealCLIContentionExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(repo.GitDir, "outgit"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(repo.GitDir, ".outflow"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, "outgit", "hooks.lock"))
+	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, ".outflow", ".lock"), "outflow hooks")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = lease.Close() }()
 	result := runRealCLI(t, dir, "", "hooks", "status")
-	if result.code != cli.ExitRecovery {
-		t.Fatalf("real contention exit = %d, want %d (%s)", result.code, cli.ExitRecovery, result.err)
+	if result.code != cli.ExitLock {
+		t.Fatalf("real contention exit = %d, want %d (%s)", result.code, cli.ExitLock, result.err)
+	}
+	if !strings.Contains(result.err, "lock is held") || !strings.Contains(result.err, "pid=") {
+		t.Fatalf("stderr = %q, want holder diagnostics", result.err)
 	}
 }
 
@@ -360,27 +367,68 @@ func TestHooksMapsConfigAndMissingKeyToUsage(t *testing.T) {
 	}
 }
 
-func TestHooksHeldLeaseIsRecoveryForStatusAndDryRunDoesNotProbe(t *testing.T) {
+func TestHooksHeldLeaseIsLockForStatusAndDryRunDoesNotProbe(t *testing.T) {
 	dir, configPath := configuredRepository(t)
 	repo, err := gitx.Discover(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(repo.GitDir, "outgit"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(repo.GitDir, ".outflow"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, "outgit", "hooks.lock"))
+	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, ".outflow", ".lock"), "outflow hooks")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = lease.Close() }()
 	status := runCLI(t, dir, "", "hooks", "status")
-	if status.code != cli.ExitRecovery {
-		t.Fatalf("held status exit = %d, want %d (%s)", status.code, cli.ExitRecovery, status.err)
+	if status.code != cli.ExitLock {
+		t.Fatalf("held status exit = %d, want %d (%s)", status.code, cli.ExitLock, status.err)
+	}
+	if !strings.Contains(status.err, "pid=") || !strings.Contains(status.err, `command="outflow hooks"`) {
+		t.Fatalf("held status stderr = %q, want holder diagnostics", status.err)
 	}
 	dryRun := runCLI(t, dir, configPath, "--dry-run", "hooks", "install", "pre-commit")
 	if dryRun.code != cli.ExitOK {
 		t.Fatalf("held dry-run exit = %d, want %d (%s)", dryRun.code, cli.ExitOK, dryRun.err)
+	}
+}
+
+func TestHooksDryRunJSONSortedHookNames(t *testing.T) {
+	dir := initRepository(t)
+	configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit:\n    - [outflow, run-on-staged]\n  pre-push: [[tool]]\n  commit-msg: [[tool]]\n")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "explicit install adds cleanup in sorted order",
+			args: []string{"--json", "--dry-run", "hooks", "install", "pre-push", "pre-commit", "pre-push"},
+			want: "{\"schema_version\":1,\"action\":\"install\",\"hooks\":[\"post-commit\",\"pre-commit\",\"pre-push\"],\"dry_run\":true}\n",
+		},
+		{
+			name: "unnamed install reports sorted configured names",
+			args: []string{"--json", "--dry-run", "hooks", "install"},
+			want: "{\"schema_version\":1,\"action\":\"install\",\"hooks\":[\"commit-msg\",\"post-commit\",\"pre-commit\",\"pre-push\"],\"dry_run\":true}\n",
+		},
+		{
+			name: "explicit uninstall reports sorted names",
+			args: []string{"--json", "--dry-run", "hooks", "uninstall", "pre-push", "pre-commit", "pre-push"},
+			want: "{\"schema_version\":1,\"action\":\"uninstall\",\"hooks\":[\"pre-commit\",\"pre-push\"],\"dry_run\":true}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := runCLI(t, dir, configPath, tc.args...)
+			if result.code != cli.ExitOK || result.out != tc.want || result.err != "" {
+				t.Fatalf("result = %d %q %q, want %q", result.code, result.out, result.err, tc.want)
+			}
+		})
+	}
+	for _, name := range []string{"pre-commit", "pre-push", "post-commit"} {
+		if _, err := os.Stat(filepath.Join(dir, ".git", "hooks", name)); !os.IsNotExist(err) {
+			t.Fatalf("dry run created hook %s: %v", name, err)
+		}
 	}
 }
 
@@ -422,7 +470,7 @@ func nestedConfigRepository(t *testing.T) (string, string) {
 	if err := os.WriteFile(filepath.Join(root, "sub", "shared"), []byte("not a directory"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	path := writeConfigAt(t, filepath.Join(root, "sub", "outgit.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: task\n      include: [\"**/*\"]\n      cwd: shared\n      commands: [[tool]]\nhooks:\n  pre-commit: [[true]]\n")
+	path := writeConfigAt(t, filepath.Join(root, "sub", "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: task\n      include: [\"**/*\"]\n      cwd: shared\n      commands: [[tool]]\nhooks:\n  pre-commit: [[true]]\n")
 	return root, path
 }
 
@@ -528,6 +576,100 @@ func TestDoctorHookPortalsAreReadOnly(t *testing.T) {
 	}
 }
 
+func TestDoctorHookPathStatAndNoOwnershipInference(t *testing.T) {
+	t.Run("follows symlink to directory and rejects symlink to file", func(t *testing.T) {
+		dir := initRepository(t)
+		writeStarter(t, dir)
+		if err := os.Mkdir(filepath.Join(dir, "real-hooks"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real-hooks", filepath.Join(dir, "hook-link")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		runGit(t, dir, "config", "core.hooksPath", "hook-link")
+		report, err := New("devel").Doctor(context.Background(), cli.Invocation{CWD: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if check := checkNamed(t, report, "hooks"); check.Status != "pass" {
+			t.Fatalf("symlinked directory hooks check = %#v", check)
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, "hook-target"), []byte("fixture"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("hook-target", filepath.Join(dir, "file-link")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		runGit(t, dir, "config", "core.hooksPath", "file-link")
+		report, err = New("devel").Doctor(context.Background(), cli.Invocation{CWD: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if check := checkNamed(t, report, "hooks"); check.Status != "fail" || check.Detail != "hooks path is not a directory" {
+			t.Fatalf("symlinked file hooks check = %#v", check)
+		}
+	})
+
+	t.Run("fails on inaccessible hooks path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows does not enforce POSIX directory permissions")
+		}
+		dir := initRepository(t)
+		writeStarter(t, dir)
+		parent := filepath.Join(dir, "locked")
+		if err := os.MkdirAll(filepath.Join(parent, "hooks"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(parent, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+		if _, err := os.Stat(filepath.Join(parent, "hooks")); err == nil {
+			t.Skip("process can still stat through a directory without permissions")
+		}
+		a := New("devel").(*App)
+		a.hooksPath = func(context.Context, gitx.Repository) ([]byte, error) {
+			return []byte(filepath.Join(parent, "hooks")), nil
+		}
+		report, err := a.Doctor(context.Background(), cli.Invocation{CWD: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if check := checkNamed(t, report, "hooks"); check.Status != "fail" || check.Detail != "hooks path is inaccessible" {
+			t.Fatalf("inaccessible hooks check = %#v", check)
+		}
+	})
+
+	t.Run("ignores wrapper ownership and registry validity", func(t *testing.T) {
+		dir := initRepository(t)
+		writeStarter(t, dir)
+		hooksDir := filepath.Join(dir, ".git", "hooks")
+		if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		foreign := []byte("#!/bin/sh\nforeign\n")
+		if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), foreign, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		registryDir := filepath.Join(dir, ".git", ".outflow")
+		if err := os.MkdirAll(registryDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		registryPath := filepath.Join(registryDir, "hooks.json")
+		registry := []byte("not json\n")
+		if err := os.WriteFile(registryPath, registry, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := runCLI(t, dir, "", "--json", "doctor")
+		if result.code != cli.ExitOK || !strings.Contains(result.out, `"name":"hooks","status":"pass"`) {
+			t.Fatalf("doctor = %d %q %q", result.code, result.out, result.err)
+		}
+		assertUnchanged(t, filepath.Join(hooksDir, "pre-commit"), foreign, true)
+		assertUnchanged(t, registryPath, registry, true)
+	})
+}
+
 func TestDoctorHookQueryFailureUsesSafeDiagnostic(t *testing.T) {
 	dir := initRepository(t)
 	writeStarter(t, dir)
@@ -587,7 +729,7 @@ func configuredRepository(t *testing.T) (string, string) {
 
 func writeConfig(t *testing.T, dir, contents string) string {
 	t.Helper()
-	path := filepath.Join(dir, "outgit.yaml")
+	path := filepath.Join(dir, "outflow.yaml")
 	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -595,11 +737,11 @@ func writeConfig(t *testing.T, dir, contents string) string {
 }
 
 func TestAppSubprocess(t *testing.T) {
-	if os.Getenv("OUTGIT_APP_HELPER") != "1" {
+	if os.Getenv("OUTFLOW_APP_HELPER") != "1" {
 		return
 	}
 	var args []string
-	if err := json.Unmarshal([]byte(os.Getenv("OUTGIT_APP_ARGS")), &args); err != nil {
+	if err := json.Unmarshal([]byte(os.Getenv("OUTFLOW_APP_ARGS")), &args); err != nil {
 		os.Exit(cli.ExitUsage)
 	}
 	os.Exit(cli.Run(context.Background(), args, cli.Streams{In: os.Stdin, Out: os.Stdout, Err: os.Stderr}, New("devel")))
@@ -621,7 +763,7 @@ func runRealCLI(t *testing.T, dir, configPath string, args ...string) struct {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=TestAppSubprocess")
-	cmd.Env = append(os.Environ(), "OUTGIT_APP_HELPER=1", "OUTGIT_APP_ARGS="+string(encoded))
+	cmd.Env = append(os.Environ(), "OUTFLOW_APP_HELPER=1", "OUTFLOW_APP_ARGS="+string(encoded))
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
@@ -663,9 +805,209 @@ type failingWriter struct{ err error }
 
 func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
 
+const (
+	lockHeldEnvelope         = "{\"schema_version\":1,\"error\":{\"kind\":\"lock_held\",\"message\":\"lock held\"}}\n"
+	recoveryRequiredEnvelope = "{\"schema_version\":1,\"error\":{\"kind\":\"recovery_required\",\"message\":\"recovery required\"}}\n"
+	usageEnvelope            = "{\"schema_version\":1,\"error\":{\"kind\":\"usage\",\"message\":\"invalid command usage\"}}\n"
+	operationalEnvelope      = "{\"schema_version\":1,\"error\":{\"kind\":\"operational\",\"message\":\"command failed\"}}\n"
+)
+
+const lockHolderTestEnv = "OUTFLOW_TEST_LOCK_HOLDER"
+
+func TestLockHolderHelper(t *testing.T) {
+	path := os.Getenv(lockHolderTestEnv + "_PATH")
+	if path == "" {
+		return
+	}
+	lease, err := lockx.Acquire(path, os.Getenv(lockHolderTestEnv+"_COMMAND"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if corrupt, ok := os.LookupEnv(lockHolderTestEnv + "_CORRUPT"); ok {
+		handle, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			_ = lease.Close()
+			t.Fatal(err)
+		}
+		info, err := handle.Stat()
+		if err != nil {
+			_ = handle.Close()
+			_ = lease.Close()
+			t.Fatal(err)
+		}
+		payload := []byte(corrupt)
+		if int64(len(payload)) > info.Size() {
+			payload = payload[:info.Size()]
+		}
+		if _, err := handle.WriteAt(payload, 0); err != nil {
+			_ = handle.Close()
+			_ = lease.Close()
+			t.Fatal(err)
+		}
+		if err := handle.Close(); err != nil {
+			_ = lease.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stdout.WriteString("ready\n"); err != nil {
+		_ = lease.Close()
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		_ = lease.Close()
+		t.Fatal(err)
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type testLockHolder struct {
+	t     *testing.T
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	pid   int
+}
+
+func holdTestLock(t *testing.T, path, command string, env ...string) *testLockHolder {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLockHolderHelper$")
+	cmd.Env = append(os.Environ(),
+		lockHolderTestEnv+"_PATH="+path,
+		lockHolderTestEnv+"_COMMAND="+command,
+	)
+	cmd.Env = append(cmd.Env, env...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "ready" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("lock holder readiness = %q, %v", line, err)
+	}
+	holder := &testLockHolder{t: t, cmd: cmd, stdin: stdin, pid: cmd.Process.Pid}
+	t.Cleanup(holder.release)
+	return holder
+}
+
+func (h *testLockHolder) release() {
+	if h.stdin != nil {
+		if err := h.stdin.Close(); err != nil {
+			h.t.Errorf("close lock holder stdin: %v", err)
+		}
+		h.stdin = nil
+	}
+	if h.cmd != nil {
+		if err := h.cmd.Wait(); err != nil {
+			h.t.Errorf("wait for lock holder: %v", err)
+		}
+		h.cmd = nil
+	}
+}
+
+func runOutflowBinary(t *testing.T, binary, dir string, args ...string) (int, string, string) {
+	t.Helper()
+	argv := append([]string{"--cwd", dir}, args...)
+	cmd := exec.CommandContext(t.Context(), binary, argv...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	code := 0
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return code, stdout.String(), stderr.String()
+}
+
+func assertLockContentionResult(t *testing.T, code int, stdout, stderr string, pid int, command, envelope string) {
+	t.Helper()
+	if code != cli.ExitLock {
+		t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", code, cli.ExitLock, stdout, stderr)
+	}
+	if stdout != envelope {
+		t.Fatalf("stdout = %q, want %q", stdout, envelope)
+	}
+	for _, part := range []string{"pid=" + strconv.Itoa(pid), "command=\"" + command + "\"", "started_at=", "hostname="} {
+		if !strings.Contains(stderr, part) {
+			t.Fatalf("stderr = %q, want holder detail %q", stderr, part)
+		}
+	}
+}
+
+func TestCLIContentionLockJSON(t *testing.T) {
+	binary := buildSelfBinary(t)
+	t.Run("hooks registry lock", func(t *testing.T) {
+		dir := initRepository(t)
+		repo, err := gitx.Discover(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(repo.GitDir, ".outflow", ".lock")
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		holder := holdTestLock(t, lockPath, "outflow hooks")
+		code, stdout, stderr := runOutflowBinary(t, binary, dir, "--json", "hooks", "status")
+		assertLockContentionResult(t, code, stdout, stderr, holder.pid, "outflow hooks", lockHeldEnvelope)
+	})
+	t.Run("transaction lock", func(t *testing.T) {
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "a\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		writeRepoFile(t, dir, "a.txt", "unstaged\n")
+		configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
+		indexPath := repositoryGitPath(t, dir, "index")
+		indexBefore, indexPresent, _ := readFileIfExists(t, indexPath)
+		worktree := filepath.Join(dir, "a.txt")
+		worktreeBefore, worktreePresent, _ := readFileIfExists(t, worktree)
+		journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+		journalBefore, journalPresent, _ := readFileIfExists(t, journal)
+		lockPath := repositoryGitPath(t, dir, ".outflow/run-on-staged/.lock")
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		holder := holdTestLock(t, lockPath, "outflow run-on-staged")
+		code, stdout, stderr := runOutflowBinary(t, binary, dir, "--config", configPath, "--json", "run-on-staged")
+		assertLockContentionResult(t, code, stdout, stderr, holder.pid, "outflow run-on-staged", lockHeldEnvelope)
+		assertUnchanged(t, indexPath, indexBefore, indexPresent)
+		assertUnchanged(t, worktree, worktreeBefore, worktreePresent)
+		assertUnchanged(t, journal, journalBefore, journalPresent)
+	})
+	t.Run("malformed holder metadata", func(t *testing.T) {
+		dir := initRepository(t)
+		repo, err := gitx.Discover(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(repo.GitDir, ".outflow", ".lock")
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		holdTestLock(t, lockPath, "outflow hooks", lockHolderTestEnv+"_CORRUPT=not-json")
+		code, stdout, stderr := runOutflowBinary(t, binary, dir, "--json", "hooks", "status")
+		if code != cli.ExitLock || stdout != lockHeldEnvelope {
+			t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "lock is held") || strings.Contains(stderr, "pid=") {
+			t.Fatalf("stderr = %q, want the held-lock fallback without invented metadata", stderr)
+		}
+	})
+}
+
 func writeStarter(t *testing.T, dir string) string {
 	t.Helper()
-	path := filepath.Join(dir, "outgit.yaml")
+	path := filepath.Join(dir, "outflow.yaml")
 	if err := os.WriteFile(path, config.Starter(), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +1037,7 @@ func snapshot(t *testing.T, dir string) []byte {
 	t.Helper()
 	var result bytes.Buffer
 	for _, path := range []string{
-		filepath.Join(dir, "outgit.yaml"),
+		filepath.Join(dir, "outflow.yaml"),
 		filepath.Join(dir, ".git", "HEAD"),
 		filepath.Join(dir, ".git", "config"),
 		filepath.Join(dir, ".git", "index"),
@@ -714,11 +1056,72 @@ func snapshot(t *testing.T, dir string) []byte {
 	return result.Bytes()
 }
 
+func repositoryGitPath(t *testing.T, dir, name string) string {
+	t.Helper()
+	output, err := exec.CommandContext(t.Context(), "git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-path", name).Output()
+	if err != nil {
+		t.Fatalf("git rev-parse --git-path %s: %v", name, err)
+	}
+	return filepath.Clean(strings.TrimRight(string(output), "\r\n"))
+}
+
+func TestSnapshotRepositoryResolvesLinkedWorktreeMetadata(t *testing.T) {
+	mainRoot := initRepository(t)
+	writeRepoFile(t, mainRoot, "tracked.txt", "base\n")
+	runGit(t, mainRoot, "add", "--", "tracked.txt")
+	runGit(t, mainRoot, "commit", "-m", "base")
+	linkedRoot := filepath.Join(t.TempDir(), "linked")
+	runGit(t, mainRoot, "worktree", "add", "--quiet", "-b", "snapshot-linked", linkedRoot)
+
+	lockPath := repositoryGitPath(t, linkedRoot, ".outflow/run-on-staged/.lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := lockx.Acquire(lockPath, "outflow run-on-staged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lease.Close() }()
+
+	snapshot := snapshotRepository(t, linkedRoot)
+	if !bytes.Contains(snapshot, []byte(`"command":"outflow run-on-staged"`)) {
+		t.Fatalf("snapshot missing linked transaction lock metadata: %q", snapshot)
+	}
+	rel, err := filepath.Rel(linkedRoot, lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(snapshot, []byte(rel)) {
+		t.Fatalf("snapshot did not include linked metadata path %q: %q", rel, snapshot)
+	}
+}
+
 func snapshotRepository(t *testing.T, dir string) []byte {
 	t.Helper()
 	var result bytes.Buffer
-	result.Write(snapshot(t, dir))
-	for _, tree := range []string{filepath.Join(dir, ".git", "refs"), filepath.Join(dir, ".git", "hooks"), filepath.Join(dir, ".git", "outgit")} {
+	for _, path := range []string{
+		filepath.Join(dir, "outflow.yaml"),
+		repositoryGitPath(t, dir, "HEAD"),
+		repositoryGitPath(t, dir, "config"),
+		repositoryGitPath(t, dir, "index"),
+	} {
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			result.WriteString("<missing>\x00")
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		result.Write(data)
+		result.WriteByte(0)
+	}
+	outflow := repositoryGitPath(t, dir, ".outflow")
+	locks := []string{
+		filepath.Clean(repositoryGitPath(t, dir, ".outflow/.lock")),
+		filepath.Clean(repositoryGitPath(t, dir, ".outflow/run-on-staged/.lock")),
+	}
+	for _, tree := range []string{repositoryGitPath(t, dir, "refs"), repositoryGitPath(t, dir, "hooks"), outflow} {
 		err := filepath.WalkDir(tree, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if os.IsNotExist(walkErr) {
@@ -735,9 +1138,21 @@ func snapshotRepository(t *testing.T, dir string) []byte {
 			if entry.IsDir() {
 				return nil
 			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return err
+			var data []byte
+			isLock := false
+			for _, lock := range locks {
+				if filepath.Clean(path) == lock {
+					isLock = true
+					break
+				}
+			}
+			if isLock {
+				data = readLockMetadataSnapshot(t, path)
+			} else {
+				data, err = os.ReadFile(path)
+				if err != nil {
+					return err
+				}
 			}
 			result.Write(data)
 			result.WriteByte(0)
@@ -784,7 +1199,7 @@ func writeRepoFile(t *testing.T, dir, name, contents string) {
 const cleanupHooksConfig = `version: 1
 hooks:
   pre-commit:
-    - [outgit, run-on-staged]
+    - [outflow, run-on-staged]
   post-commit:
     - [tool]
 run-on-staged:
@@ -889,7 +1304,7 @@ func TestHookInstallBatchPreservesForeignPostCommit(t *testing.T) {
 		}
 		indexPath := filepath.Join(dir, ".git", "index")
 		indexBefore, indexPresent, indexInfo := readFileIfExists(t, indexPath)
-		registryPath := filepath.Join(dir, ".git", "outgit", "hooks.json")
+		registryPath := filepath.Join(dir, ".git", ".outflow", "hooks.json")
 
 		result := runCLI(t, dir, configPath, "hooks", "install", "pre-commit")
 		if result.code != cli.ExitError {
@@ -919,7 +1334,7 @@ func TestHookInstallBatchPreservesForeignPostCommit(t *testing.T) {
 		if err := os.WriteFile(postPath, drifted, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		registryPath := filepath.Join(dir, ".git", "outgit", "hooks.json")
+		registryPath := filepath.Join(dir, ".git", ".outflow", "hooks.json")
 		registryBefore, _, _ := readFileIfExists(t, registryPath)
 
 		result := runCLI(t, dir, configPath, "hooks", "install", "pre-commit")
@@ -928,6 +1343,96 @@ func TestHookInstallBatchPreservesForeignPostCommit(t *testing.T) {
 		}
 		assertUnchanged(t, postPath, drifted, true)
 		assertUnchanged(t, filepath.Join(hooksDir, "pre-commit"), nil, false)
+		assertUnchanged(t, registryPath, registryBefore, true)
+	})
+
+	t.Run("unrelated foreign post-commit without cleanup request", func(t *testing.T) {
+		dir := initRepository(t)
+		configPath := writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit: [[tool]]\n")
+		hooksDir := filepath.Join(dir, ".git", "hooks")
+		if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		foreignPath := filepath.Join(hooksDir, "post-commit")
+		foreign := []byte("#!/bin/sh\nforeign post-commit\n")
+		if err := os.WriteFile(foreignPath, foreign, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		result := runCLI(t, dir, configPath, "hooks", "install", "pre-commit")
+		if result.code != cli.ExitOK {
+			t.Fatalf("install exit = %d, want %d (%s)", result.code, cli.ExitOK, result.err)
+		}
+		assertUnchanged(t, foreignPath, foreign, true)
+		pre, count := statusFor(hookStatus(t, dir, ""), "pre-commit")
+		if count != 1 || !pre.Owned || !pre.Configured || pre.Internal {
+			t.Fatalf("pre-commit = %#v", pre)
+		}
+		var registry hooks.Registry
+		if err := json.Unmarshal(mustRead(t, filepath.Join(dir, ".git", ".outflow", "hooks.json")), &registry); err != nil {
+			t.Fatal(err)
+		}
+		if _, recorded := registry.Hooks["post-commit"]; recorded {
+			t.Fatalf("unrelated foreign post-commit was recorded: %#v", registry.Hooks)
+		}
+	})
+}
+
+func TestPreCommitDependencyGuards(t *testing.T) {
+	setup := func(t *testing.T) (string, string, string, string) {
+		t.Helper()
+		dir := initRepository(t)
+		configPath := writeConfig(t, dir, cleanupHooksConfig)
+		installPreCommit(t, dir, configPath)
+		return dir, configPath, filepath.Join(dir, ".git", "hooks", "pre-commit"), filepath.Join(dir, ".git", "hooks", "post-commit")
+	}
+
+	t.Run("uninstall pre-commit refuses foreign recorded dependency", func(t *testing.T) {
+		dir, _, prePath, postPath := setup(t)
+		registryPath := filepath.Join(dir, ".git", ".outflow", "hooks.json")
+		var registry hooks.Registry
+		if err := json.Unmarshal(mustRead(t, registryPath), &registry); err != nil {
+			t.Fatal(err)
+		}
+		record := registry.Hooks["post-commit"]
+		record.HooksPath = filepath.Join(dir, "different-hooks")
+		registry.Hooks["post-commit"] = record
+		encoded, err := json.Marshal(registry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(registryPath, append(encoded, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		registryBefore := mustRead(t, registryPath)
+		preBefore := mustRead(t, prePath)
+		postBefore := mustRead(t, postPath)
+
+		result := runCLI(t, dir, "", "hooks", "uninstall", "pre-commit")
+		if result.code != cli.ExitError || !strings.Contains(result.err, "foreign") {
+			t.Fatalf("uninstall exit = %d, want %d with foreign refusal (%s)", result.code, cli.ExitError, result.err)
+		}
+		assertUnchanged(t, prePath, preBefore, true)
+		assertUnchanged(t, postPath, postBefore, true)
+		assertUnchanged(t, registryPath, registryBefore, true)
+	})
+
+	t.Run("uninstall pre-commit refuses drifted recorded dependency", func(t *testing.T) {
+		dir, _, prePath, postPath := setup(t)
+		registryPath := filepath.Join(dir, ".git", ".outflow", "hooks.json")
+		drifted := []byte("#!/bin/sh\nedited dependency\n")
+		if err := os.WriteFile(postPath, drifted, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		registryBefore := mustRead(t, registryPath)
+		preBefore := mustRead(t, prePath)
+
+		result := runCLI(t, dir, "", "hooks", "uninstall", "pre-commit")
+		if result.code != cli.ExitError || !strings.Contains(result.err, "drifted") {
+			t.Fatalf("uninstall exit = %d, want %d with drifted refusal (%s)", result.code, cli.ExitError, result.err)
+		}
+		assertUnchanged(t, prePath, preBefore, true)
+		assertUnchanged(t, postPath, drifted, true)
 		assertUnchanged(t, registryPath, registryBefore, true)
 	})
 }
@@ -956,7 +1461,7 @@ func TestPostCommitHookRoles(t *testing.T) {
 			t.Fatalf("pre-commit = %#v", pre)
 		}
 
-		registryPath := filepath.Join(dir, ".git", "outgit", "hooks.json")
+		registryPath := filepath.Join(dir, ".git", ".outflow", "hooks.json")
 		registryBefore := mustRead(t, registryPath)
 
 		if result := runCLI(t, dir, configPath, "hooks", "install", "post-commit"); result.code != cli.ExitOK {
@@ -1020,6 +1525,65 @@ func TestPostCommitHookRoles(t *testing.T) {
 			t.Fatalf("post-commit after pre-commit uninstall = %#v", post)
 		}
 		assertUnchanged(t, postPath, before, true)
+	})
+
+	t.Run("named combined install retains recorded internal role", func(t *testing.T) {
+		dir := initRepository(t)
+		configPath := writeConfig(t, dir, cleanupHooksConfig)
+		installPreCommit(t, dir, configPath)
+		postPath := filepath.Join(dir, ".git", "hooks", "post-commit")
+		before := mustRead(t, postPath)
+		writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit: [[tool]]\n  post-commit: [[tool]]\n")
+
+		result := runCLI(t, dir, configPath, "hooks", "install", "pre-commit", "post-commit")
+		if result.code != cli.ExitOK {
+			t.Fatalf("combined install exit = %d (%s)", result.code, result.err)
+		}
+		post, count := statusFor(hookStatus(t, dir, ""), "post-commit")
+		if count != 1 || !post.Owned || !post.Configured || !post.Internal {
+			t.Fatalf("combined install post-commit = %#v, want both roles retained", post)
+		}
+		assertUnchanged(t, postPath, before, true)
+	})
+
+	t.Run("unnamed combined install retains recorded internal role", func(t *testing.T) {
+		dir := initRepository(t)
+		configPath := writeConfig(t, dir, cleanupHooksConfig)
+		installPreCommit(t, dir, configPath)
+		postPath := filepath.Join(dir, ".git", "hooks", "post-commit")
+		before := mustRead(t, postPath)
+		writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit: [[tool]]\n  post-commit: [[tool]]\n")
+
+		result := runCLI(t, dir, configPath, "hooks", "install")
+		if result.code != cli.ExitOK {
+			t.Fatalf("unnamed combined install exit = %d (%s)", result.code, result.err)
+		}
+		post, count := statusFor(hookStatus(t, dir, ""), "post-commit")
+		if count != 1 || !post.Owned || !post.Configured || !post.Internal {
+			t.Fatalf("unnamed combined install post-commit = %#v, want both roles retained", post)
+		}
+		assertUnchanged(t, postPath, before, true)
+	})
+
+	t.Run("unnamed pre-commit-only install drops recorded internal role", func(t *testing.T) {
+		dir := initRepository(t)
+		configPath := writeConfig(t, dir, cleanupHooksConfig)
+		installPreCommit(t, dir, configPath)
+		postPath := filepath.Join(dir, ".git", "hooks", "post-commit")
+		if _, present, _ := readFileIfExists(t, postPath); !present {
+			t.Fatal("cleanup wrapper was not installed")
+		}
+		writeConfig(t, dir, "version: 1\nhooks:\n  pre-commit: [[tool]]\n")
+
+		result := runCLI(t, dir, configPath, "hooks", "install")
+		if result.code != cli.ExitOK {
+			t.Fatalf("unnamed pre-commit install exit = %d (%s)", result.code, result.err)
+		}
+		assertUnchanged(t, postPath, nil, false)
+		rows := hookStatus(t, dir, "")
+		if len(rows) != 1 || rows[0].Name != "pre-commit" || rows[0].Internal {
+			t.Fatalf("status after unnamed cleanup removal = %#v", rows)
+		}
 	})
 
 	t.Run("reinstalling pre-commit without the run-on-staged command drops cleanup", func(t *testing.T) {
@@ -1146,6 +1710,8 @@ func mustRead(t *testing.T, path string) []byte {
 }
 
 // snapshotTree records modes and regular-file bytes to detect metadata changes.
+// The hook lock metadata is read with a bounded read inside bytes 0-4095 so
+// the Windows lock byte at offset 4096 is never touched.
 func snapshotTree(t *testing.T, root string) map[string]string {
 	t.Helper()
 	result := map[string]string{}
@@ -1163,9 +1729,14 @@ func snapshotTree(t *testing.T, root string) map[string]string {
 		}
 		record := info.Mode().String()
 		if info.Mode().IsRegular() {
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return err
+			var data []byte
+			if rel == filepath.Join(".git", ".outflow", ".lock") {
+				data = readLockMetadataSnapshot(t, path)
+			} else {
+				data, err = os.ReadFile(path)
+				if err != nil {
+					return err
+				}
 			}
 			record += ":" + string(data)
 		}
@@ -1176,6 +1747,58 @@ func snapshotTree(t *testing.T, root string) map[string]string {
 		t.Fatal(err)
 	}
 	return result
+}
+
+const lockMetadataSnapshotLimit = 4096
+
+func readLockMetadataSnapshot(t *testing.T, path string) []byte {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() < 0 || info.Size() > lockMetadataSnapshotLimit {
+		t.Fatalf("lock metadata size = %d, want 0..%d", info.Size(), lockMetadataSnapshotLimit)
+	}
+	data := make([]byte, info.Size())
+	if _, err := io.ReadFull(file, data); err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func readHookLockOwner(t *testing.T, path string) lockx.Owner {
+	t.Helper()
+	var owner lockx.Owner
+	if err := json.Unmarshal(readLockMetadataSnapshot(t, path), &owner); err != nil {
+		t.Fatalf("decode hook lock owner metadata: %v", err)
+	}
+	return owner
+}
+
+func assertHookLockOwner(t *testing.T, owner lockx.Owner) {
+	t.Helper()
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner.PID != os.Getpid() {
+		t.Fatalf("lock PID = %d, want %d", owner.PID, os.Getpid())
+	}
+	if owner.Command != "outflow hooks" {
+		t.Fatalf("lock command = %q, want %q", owner.Command, "outflow hooks")
+	}
+	if owner.StartedAt.IsZero() {
+		t.Fatal("lock started_at is zero")
+	}
+	if owner.Hostname != hostname {
+		t.Fatalf("lock hostname = %q, want %q", owner.Hostname, hostname)
+	}
 }
 
 func TestUninstallDryRunDoesNotTouchRegistryMetadata(t *testing.T) {
@@ -1190,7 +1813,7 @@ func TestUninstallDryRunDoesNotTouchRegistryMetadata(t *testing.T) {
 		if result.out != want {
 			t.Fatalf("stdout = %q, want %q", result.out, want)
 		}
-		if _, err := os.Stat(filepath.Join(dir, ".git", "outgit")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(dir, ".git", ".outflow")); !os.IsNotExist(err) {
 			t.Fatalf("dry run created registry metadata: %v", err)
 		}
 		if after := snapshotTree(t, dir); !reflect.DeepEqual(before, after) {
@@ -1204,36 +1827,35 @@ func TestUninstallDryRunDoesNotTouchRegistryMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lockDir := filepath.Join(repo.GitDir, "outgit")
+		lockDir := filepath.Join(repo.GitDir, ".outflow")
 		if err := os.MkdirAll(lockDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		lockPath := filepath.Join(lockDir, "hooks.lock")
-		if err := os.WriteFile(lockPath, []byte("existing lease\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		// Windows locks deny reads of the locked byte range, so compare the
-		// exact contents outside the interval while the lease is held.
-		before := snapshotTree(t, dir)
-		lease, err := lockx.Acquire(lockPath)
+		lockPath := filepath.Join(lockDir, ".lock")
+		lease, err := lockx.Acquire(lockPath, "outflow hooks")
 		if err != nil {
 			t.Fatal(err)
 		}
+		closed := false
 		defer func() {
-			if lease != nil {
+			if !closed {
 				_ = lease.Close()
 			}
 		}()
+		assertHookLockOwner(t, readHookLockOwner(t, lockPath))
+		// Compare metadata and repository state while the lease is still held.
+		before := snapshotTree(t, dir)
 		result := runCLI(t, dir, "", "--json", "--dry-run", "hooks", "uninstall")
-		closeErr := lease.Close()
-		lease = nil
-		if closeErr != nil {
-			t.Fatal(closeErr)
-		}
 		if result.code != cli.ExitOK {
 			t.Fatalf("exit = %d, want 0 (%s)", result.code, result.err)
 		}
-		if after := snapshotTree(t, dir); !reflect.DeepEqual(before, after) {
+		after := snapshotTree(t, dir)
+		closeErr := lease.Close()
+		closed = true
+		if closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if !reflect.DeepEqual(before, after) {
 			t.Fatalf("dry run changed a leased repository:\nbefore %#v\nafter  %#v", before, after)
 		}
 	})
@@ -1257,15 +1879,71 @@ func TestUninstallDryRunDoesNotTouchRegistryMetadata(t *testing.T) {
 	})
 
 	t.Run("explicit names do not read the registry", func(t *testing.T) {
-		dir := initRepository(t)
-		result := runCLI(t, dir, "", "--json", "--dry-run", "hooks", "uninstall", "pre-commit")
-		if result.code != cli.ExitOK {
-			t.Fatalf("exit = %d, want 0 (%s)", result.code, result.err)
-		}
-		want := "{\"schema_version\":1,\"action\":\"uninstall\",\"hooks\":[\"pre-commit\"],\"dry_run\":true}\n"
-		if result.out != want {
-			t.Fatalf("stdout = %q, want %q", result.out, want)
-		}
+		const want = "{\"schema_version\":1,\"action\":\"uninstall\",\"hooks\":[\"pre-commit\"],\"dry_run\":true}\n"
+
+		t.Run("plain repository", func(t *testing.T) {
+			dir := initRepository(t)
+			result := runCLI(t, dir, "", "--json", "--dry-run", "hooks", "uninstall", "pre-commit")
+			if result.code != cli.ExitOK {
+				t.Fatalf("exit = %d, want 0 (%s)", result.code, result.err)
+			}
+			if result.out != want {
+				t.Fatalf("stdout = %q, want %q", result.out, want)
+			}
+		})
+
+		t.Run("malformed registry", func(t *testing.T) {
+			dir, repo := recoveryRepository(t)
+			writeBrokenHookRegistry(t, repo)
+			before := snapshotTree(t, dir)
+			result := runCLI(t, dir, "", "--json", "--dry-run", "hooks", "uninstall", "pre-commit")
+			if result.code != cli.ExitOK {
+				t.Fatalf("exit = %d, want 0 (%s)", result.code, result.err)
+			}
+			if result.out != want {
+				t.Fatalf("stdout = %q, want %q", result.out, want)
+			}
+			if after := snapshotTree(t, dir); !reflect.DeepEqual(before, after) {
+				t.Fatalf("named dry run changed a malformed registry repository:\nbefore %#v\nafter  %#v", before, after)
+			}
+		})
+
+		t.Run("held lock", func(t *testing.T) {
+			dir, repo := recoveryRepository(t)
+			lockDir := filepath.Join(repo.GitDir, ".outflow")
+			if err := os.MkdirAll(lockDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := filepath.Join(lockDir, ".lock")
+			lease, err := lockx.Acquire(lockPath, "outflow hooks")
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					_ = lease.Close()
+				}
+			}()
+			assertHookLockOwner(t, readHookLockOwner(t, lockPath))
+			before := snapshotTree(t, dir)
+			result := runCLI(t, dir, "", "--json", "--dry-run", "hooks", "uninstall", "pre-commit")
+			if result.code != cli.ExitOK {
+				t.Fatalf("exit = %d, want 0 (%s)", result.code, result.err)
+			}
+			if result.out != want {
+				t.Fatalf("stdout = %q, want %q", result.out, want)
+			}
+			after := snapshotTree(t, dir)
+			closeErr := lease.Close()
+			closed = true
+			if closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("named dry run changed a leased repository:\nbefore %#v\nafter  %#v", before, after)
+			}
+		})
 	})
 
 	t.Run("malformed registry preview fails", func(t *testing.T) {
@@ -1290,17 +1968,17 @@ func TestHookCommandsRejectInvalidNames(t *testing.T) {
 
 func TestUninstallWithoutNamesSurfacesStatusFailure(t *testing.T) {
 	dir, repo := recoveryRepository(t)
-	if err := os.MkdirAll(filepath.Join(repo.GitDir, "outgit"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(repo.GitDir, ".outflow"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, "outgit", "hooks.lock"))
+	lease, err := lockx.Acquire(filepath.Join(repo.GitDir, ".outflow", ".lock"), "outflow hooks")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = lease.Close() }()
 
 	result := runCLI(t, dir, "", "hooks", "uninstall")
-	if result.code != cli.ExitRecovery || result.err == "" {
+	if result.code != cli.ExitLock || result.err == "" {
 		t.Fatalf("exit = %d, stderr = %q", result.code, result.err)
 	}
 }

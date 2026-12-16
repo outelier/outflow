@@ -105,20 +105,20 @@ func Begin(ctx context.Context, repo gitx.Repository, id string) (*Transaction, 
 	// Validate the per-worktree metadata layout before Git resolves it. This
 	// refuses a non-directory, symlink, junction, or reparse redirect before any
 	// path resolution can fail or any byte can be written below it.
-	runOnStagedRoot := filepath.Join(repo.GitDir, "outgit", "run-on-staged")
+	runOnStagedRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
 	txnRoot := filepath.Join(runOnStagedRoot, "txn")
 	if err := admitMetadataLayout(repo, runOnStagedRoot, txnRoot); err != nil {
 		return nil, err
 	}
-	lockPath, err := gitPath(ctx, repo, "outgit/run-on-staged/lock")
+	lockPath, err := gitPath(ctx, repo, ".outflow/run-on-staged/.lock")
 	if err != nil {
 		return nil, err
 	}
-	journalPath, err := gitPath(ctx, repo, "outgit/run-on-staged/journal.json")
+	journalPath, err := gitPath(ctx, repo, ".outflow/run-on-staged/journal.json")
 	if err != nil {
 		return nil, err
 	}
-	dir, err := gitPath(ctx, repo, "outgit/run-on-staged/txn/"+id)
+	dir, err := gitPath(ctx, repo, ".outflow/run-on-staged/txn/"+id)
 	if err != nil {
 		return nil, err
 	}
@@ -131,10 +131,10 @@ func Begin(ctx context.Context, repo gitx.Repository, id string) (*Transaction, 
 		return nil, err
 	}
 
-	lease, err := lockx.Acquire(lockPath)
+	lease, err := lockx.Acquire(lockPath, "outflow run-on-staged")
 	if err != nil {
 		if errors.Is(err, lockx.ErrHeld) {
-			return nil, fmt.Errorf("%w: %w", ErrRecoveryRequired, err)
+			return nil, fmt.Errorf("acquire transaction lease: %w", err)
 		}
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func Begin(ctx context.Context, repo gitx.Repository, id string) (*Transaction, 
 	}()
 
 	if _, err := os.Lstat(journalPath); err == nil {
-		return nil, recoveryf("an active journal exists at %s; run outgit run-on-staged recover before starting another transaction", journalPath)
+		return nil, recoveryf("an active journal exists at %s; run outflow run-on-staged recover before starting another transaction", journalPath)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -908,7 +908,8 @@ func (t *Transaction) verifyIndexBackup() error {
 
 // verifyMatchedWorktree compares one coherent worktree snapshot against the
 // checkpoint maps that apply: content always, Git mode only when core.filemode
-// is respected, and permissions only when the checkpoint recorded them.
+// is respected, and permissions always for a non-empty matched set. Only the
+// initial prepared empty-matched-set journal may omit permission evidence.
 func (t *Transaction) verifyMatchedWorktree(ctx context.Context, expected Checkpoint) error {
 	if err := t.validateWorktreePaths(t.matched); err != nil {
 		return err
@@ -923,7 +924,11 @@ func (t *Transaction) verifyMatchedWorktree(ctx context.Context, expected Checkp
 	if t.modesOn && !equalMaps(observed.Modes, expected.Modes) {
 		return recoveryf("matched worktree mode changed after the last verified checkpoint")
 	}
-	if expected.Perms != nil && !equalMaps(observed.Perms, expected.Perms) {
+	if expected.Perms == nil {
+		if len(t.matched) != 0 {
+			return recoveryf("matched worktree permissions checkpoint is missing")
+		}
+	} else if !equalMaps(observed.Perms, expected.Perms) {
 		return recoveryf("matched worktree permissions changed after the last verified checkpoint")
 	}
 	return nil
@@ -1036,7 +1041,6 @@ func (t *Transaction) persist(phase string, original, intended, verified *Checkp
 		CommitTree:     t.commitTree,
 		Original:       *original,
 		Files:          append([]string{}, t.matched...),
-		Patches:        []PatchRecord{},
 		Partials:       append([]PartialRecord{}, t.partials...),
 	}
 	intendedCheckpoint := cloneCheckpoint(*intended)

@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/runonstaged"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/runonstaged"
 )
 
 func TestSpecExampleConfigParsesAndPlans(t *testing.T) {

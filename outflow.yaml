@@ -14,4 +14,4 @@ run-on-staged:
 
 hooks:
   pre-commit:
-    - [outgit, run-on-staged]
+    - [outflow, run-on-staged]

@@ -149,7 +149,7 @@ func TestRecoverRefusesPostCommitWithoutProvenIndexBackup(t *testing.T) {
 func TestRecoverRefusesRedirectedTransactionRootWithoutJournal(t *testing.T) {
 	requireSymlinks(t)
 	_, repo := testRepo(t)
-	root := filepath.Join(repo.GitDir, "outgit", "run-on-staged")
+	root := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestRecoverRefusesRedirectedTransactionRootWithoutJournal(t *testing.T) {
 	}
 	_, err := Recover(t.Context(), repo, true)
 	requireRecovery(t, err, "symlink")
-	if _, err := os.Lstat(filepath.Join(root, "lock")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(root, ".lock")); !os.IsNotExist(err) {
 		t.Fatalf("dry run opened the lease: %v", err)
 	}
 }
@@ -187,7 +187,7 @@ func TestRecoverRejectsUnknownPhase(t *testing.T) {
 
 func TestRecoverRejectsMissingJournalWithTransactionDirectory(t *testing.T) {
 	_, repo := testRepo(t)
-	txnRoot, err := gitPath(t.Context(), repo, "outgit/run-on-staged/txn")
+	txnRoot, err := gitPath(t.Context(), repo, ".outflow/run-on-staged/txn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,10 +409,11 @@ func TestRecoverEffectiveIndexRoleGuard(t *testing.T) {
 	cases := []struct {
 		name string
 		role string
+		want string
 	}{
-		{"temporary_commit", IndexTemporaryCommit},
-		{"parent_prepared", IndexParentPrepared},
-		{"unknown", "not-a-role"},
+		{"temporary_commit", IndexTemporaryCommit, "not a standalone recovery target"},
+		{"parent_prepared", "parent_prepared", "index_role"},
+		{"unknown", "not-a-role", "index_role"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -420,8 +421,8 @@ func TestRecoverEffectiveIndexRoleGuard(t *testing.T) {
 			mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.IndexRole = tc.role })
 			journal := fileBytes(t, tx.journalPath)
 			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "not a standalone recovery target") {
-				t.Fatalf("role %q = %+v, %v", tc.role, got, err)
+			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("role %q = %+v, %v; want %q", tc.role, got, err, tc.want)
 			}
 			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
 				t.Fatal("role refusal changed the journal")

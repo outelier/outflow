@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/testgit"
+	"github.com/outelier/outflow/internal/testgit"
 )
 
 func runOnStagedRepository(t *testing.T) (string, gitx.Repository) {

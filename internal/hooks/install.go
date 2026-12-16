@@ -371,7 +371,7 @@ func removeMatching(dir string, change hookChange) error {
 	if !os.SameFile(change.file.info, current.info) || !bytes.Equal(change.file.data, current.data) {
 		return fmt.Errorf("refuse to remove changed or replaced hook %q", change.name)
 	}
-	// The lease serializes Outgit writers, not unrelated changes between check and unlink.
+	// The lease serializes Outflow writers, not unrelated changes between check and unlink.
 	return root.Remove(change.name)
 }
 
@@ -412,7 +412,7 @@ type stagedFile struct {
 }
 
 func stageFile(dir string, data []byte, mode os.FileMode) (stagedFile, error) {
-	file, err := os.CreateTemp(dir, ".outgit-hook-*")
+	file, err := os.CreateTemp(dir, ".outflow-hook-*")
 	if err != nil {
 		return stagedFile{}, err
 	}
@@ -439,7 +439,7 @@ func fillFile(file *os.File, data []byte, mode os.FileMode) error {
 // ownership and roles are checked at native dispatch, and the pre-commit
 // transaction marker is injected only into the direct Run on Staged child.
 func wrapperScript(binary, name string) []byte {
-	return []byte("#!/bin/sh\n# managed by outgit; do not edit\nif [ \"${OUTGIT_SKIP_HOOKS:-}\" = \"1\" ]; then\n  exit 0\nfi\nexec " + shellQuote(filepath.ToSlash(binary)) + " -- hooks run " + name + " \"$@\"\n")
+	return []byte("#!/bin/sh\n# managed by outflow; do not edit\nif [ \"${OUTFLOW_SKIP_HOOKS:-}\" = \"1\" ]; then\n  exit 0\nfi\nexec " + shellQuote(filepath.ToSlash(binary)) + " -- hooks run " + name + " \"$@\"\n")
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }

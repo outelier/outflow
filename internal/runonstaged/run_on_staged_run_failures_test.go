@@ -7,24 +7,25 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/lockx"
-	"github.com/outelier/outgit/internal/config"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/config"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
 )
 
-// holdOutgitLease takes the per-worktree Outgit lease so tests can prove that
+// holdOutflowLease takes the per-worktree Outflow lease so tests can prove that
 // dry and empty runs return before Begin while a real run is refused. lockx
 // leaves the lock file in place after Close, matching production.
-func holdOutgitLease(t *testing.T, repo gitx.Repository) {
+func holdOutflowLease(t *testing.T, repo gitx.Repository) {
 	t.Helper()
-	lockPath := gitPathOf(t, repo, "outgit/run-on-staged/lock")
+	lockPath := gitPathOf(t, repo, ".outflow/run-on-staged/.lock")
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := lockx.Acquire(lockPath)
+	lease, err := lockx.Acquire(lockPath, "outflow run-on-staged")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +39,7 @@ func TestRunDryAndEmptyWithHeldLease(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
 		root, repo := runOnStagedRepository(t)
 		_ = root
-		holdOutgitLease(t, repo)
+		holdOutflowLease(t, repo)
 
 		cfg := helperConfig("format", []string{"**/*.txt"}, nil)
 		summary, err := Run(context.Background(), repo, cfg, helperRunOptions())
@@ -48,8 +49,8 @@ func TestRunDryAndEmptyWithHeldLease(t *testing.T) {
 		if len(summary.Files) != 0 || len(summary.Tasks) != 0 || len(summary.Restaged) != 0 || summary.RolledBack {
 			t.Fatalf("empty summary = %#v", summary)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/txn"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/txn"))
 	})
 
 	t.Run("dry_run", func(t *testing.T) {
@@ -57,7 +58,7 @@ func TestRunDryAndEmptyWithHeldLease(t *testing.T) {
 		writeStagedFile(t, root, "a.txt", "a\n")
 		stagePaths(t, repo, "a.txt")
 		before := indexContentAt(t, repo, repo.IndexPath, "a.txt")
-		holdOutgitLease(t, repo)
+		holdOutflowLease(t, repo)
 
 		cfg := helperConfig("format", []string{"**/*.txt"}, nil)
 		options := helperRunOptions()
@@ -78,28 +79,31 @@ func TestRunDryAndEmptyWithHeldLease(t *testing.T) {
 		if got := readStagedFile(t, root, "a.txt"); got != "a\n" {
 			t.Fatalf("worktree changed: %q", got)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/txn"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/txn"))
 	})
 }
 
 // TestRunHeldLeaseRefusesRealRun covers the Begin failure path: a real run must
-// report the held lease as recovery-required and leave no journal behind.
+// report direct lock contention and leave no journal behind.
 func TestRunHeldLeaseRefusesRealRun(t *testing.T) {
 	root, repo := runOnStagedRepository(t)
 	writeStagedFile(t, root, "a.txt", "a\n")
 	stagePaths(t, repo, "a.txt")
-	holdOutgitLease(t, repo)
+	holdOutflowLease(t, repo)
 
 	cfg := helperConfig("format", []string{"a.txt"}, nil)
 	summary, err := Run(context.Background(), repo, cfg, helperRunOptions())
-	if !errors.Is(err, txn.ErrRecoveryRequired) || !errors.Is(err, lockx.ErrHeld) {
-		t.Fatalf("Run error = %v, want ErrRecoveryRequired wrapping lockx.ErrHeld", err)
+	if !errors.Is(err, lockx.ErrHeld) || errors.Is(err, txn.ErrRecoveryRequired) {
+		t.Fatalf("Run error = %v, want direct lockx.ErrHeld without recovery semantics", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "recovery required") {
+		t.Fatalf("Run error = %q, reported misleading recovery wording", err)
 	}
 	if len(summary.Files) != 0 || len(summary.Tasks) != 0 || len(summary.Restaged) != 0 || summary.RolledBack {
 		t.Fatalf("refused summary = %#v", summary)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if entries := transactionEntries(t, repo); len(entries) != 0 {
 		t.Fatalf("transaction directories remain: %v", entries)
 	}
@@ -135,7 +139,7 @@ func TestRunRejectsActiveIndexLock(t *testing.T) {
 	if got := indexContentAt(t, repo, repo.IndexPath, "a.txt"); got != before {
 		t.Fatalf("index changed: %q -> %q", before, got)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if entries := transactionEntries(t, repo); len(entries) != 0 {
 		t.Fatalf("transaction directories remain: %v", entries)
 	}
@@ -159,9 +163,9 @@ func TestRunInvalidPlanAndDiscoveryFailures(t *testing.T) {
 				if !errors.Is(err, ErrInvalidPlan) {
 					t.Fatalf("Run error = %v, want ErrInvalidPlan", err)
 				}
-				mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/lock"))
-				mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
-				mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/txn"))
+				mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/.lock"))
+				mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
+				mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/txn"))
 			})
 		}
 	})
@@ -179,9 +183,9 @@ func TestRunInvalidPlanAndDiscoveryFailures(t *testing.T) {
 		if err == nil || errors.Is(err, ErrInvalidPlan) {
 			t.Fatalf("Run error = %v, want an operational discovery failure", err)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/lock"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/txn"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/.lock"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/txn"))
 	})
 }
 
@@ -242,7 +246,7 @@ func TestRunRelativeAlternateIndexHonorsScopesAndSerial(t *testing.T) {
 	if got := indexOIDAt(t, repo, repo.IndexPath, "other/b.txt"); got != "" {
 		t.Fatalf("default index gained other/b.txt: %q", got)
 	}
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 }
 
 // TestRunProtectedIndexDriftRetainsRecoveryData covers both post-task
@@ -279,7 +283,7 @@ func TestRunProtectedIndexDriftRetainsRecoveryData(t *testing.T) {
 		if got := readStagedFile(t, root, "a.txt"); got != "corrupt output\n" {
 			t.Fatalf("worktree = %q, want the unrestored task output", got)
 		}
-		if _, err := os.Lstat(gitPathOf(t, repo, "outgit/run-on-staged/journal.json")); err != nil {
+		if _, err := os.Lstat(gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")); err != nil {
 			t.Fatalf("journal was removed: %v", err)
 		}
 		if entries := transactionEntries(t, repo); len(entries) != 1 {
@@ -318,7 +322,7 @@ func TestRunProtectedIndexDriftRetainsRecoveryData(t *testing.T) {
 		if got := indexOIDAt(t, repo, repo.IndexPath, "b.txt"); got == "" {
 			t.Fatal("drift write was not retained in the index")
 		}
-		if _, err := os.Lstat(gitPathOf(t, repo, "outgit/run-on-staged/journal.json")); err != nil {
+		if _, err := os.Lstat(gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")); err != nil {
 			t.Fatalf("journal was removed: %v", err)
 		}
 		if entries := transactionEntries(t, repo); len(entries) != 1 {
@@ -351,7 +355,7 @@ func TestRunRefusesMissingWorktreeBeforeTasks(t *testing.T) {
 		t.Fatalf("index OID = %q, want %q", got, before)
 	}
 	mustNotExist(t, filepath.Join(root, "a.txt"))
-	mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if entries := transactionEntries(t, repo); len(entries) != 0 {
 		t.Fatalf("transaction directories remain: %v", entries)
 	}

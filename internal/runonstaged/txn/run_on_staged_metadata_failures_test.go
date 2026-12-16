@@ -599,7 +599,7 @@ func TestGitPathReportsGitFailure(t *testing.T) {
 		GitDir:    filepath.Join(missing, "git"),
 		IndexPath: filepath.Join(missing, "index"),
 	}
-	if _, err := gitPath(context.Background(), repo, "outgit/run-on-staged/journal.json"); err == nil {
+	if _, err := gitPath(context.Background(), repo, ".outflow/run-on-staged/journal.json"); err == nil {
 		t.Fatal("gitPath resolved metadata for a repository whose root does not exist")
 	}
 }

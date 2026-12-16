@@ -34,7 +34,7 @@ func EffectiveIndexPath(repo gitx.Repository) string {
 // any prepared parent lock or standalone file whose name happens to match.
 func CheckTemporaryCommitIndex(repo gitx.Repository) error {
 	path := EffectiveIndexPath(repo)
-	if os.Getenv("OUTGIT_INTERNAL_PRE_COMMIT") != "1" || os.Getenv("GIT_INDEX_FILE") == "" || !temporaryCommitPath(repo, path) {
+	if os.Getenv("OUTFLOW_INTERNAL_PRE_COMMIT") != "1" || os.Getenv("GIT_INDEX_FILE") == "" || !temporaryCommitPath(repo, path) {
 		return recoveryf("effective index %q is a Git temporary or lock file; only the owned pre-commit hook may use Git's temporary commit index", path)
 	}
 	if err := checkIndexFile(path); err != nil {

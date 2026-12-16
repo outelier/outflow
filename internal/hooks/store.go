@@ -19,7 +19,7 @@ import (
 	"github.com/outelier/core/execx"
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/lockx"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/config"
 )
 
 type Store struct{ Repo *gitx.Repository }
@@ -145,10 +145,10 @@ func registryPathInCommon(commonOutput string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve physical Git common directory: %w", err)
 	}
-	if err := validateDirectories(common, "outgit"); err != nil {
+	if err := validateDirectories(common, ".outflow"); err != nil {
 		return "", fmt.Errorf("unsafe hook registry directory: %w", err)
 	}
-	return filepath.Join(common, "outgit", "hooks.json"), nil
+	return filepath.Join(common, ".outflow", "hooks.json"), nil
 }
 
 func (s Store) openHooks(ctx context.Context, names []string) (*storeState, []inspectedHook, error) {
@@ -196,8 +196,8 @@ func (s Store) openAtCommonDir(ctx context.Context, path string) (*storeState, e
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(common, "outgit")
-	if err := validateDirectories(common, "outgit"); err != nil {
+	dir := filepath.Join(common, ".outflow")
+	if err := validateDirectories(common, ".outflow"); err != nil {
 		return nil, fmt.Errorf("unsafe hook registry directory: %w", err)
 	}
 	lease, err := acquireRegistryLease(dir)
@@ -218,7 +218,7 @@ func acquireRegistryLease(dir string) (io.Closer, error) {
 		return nil, fmt.Errorf("create registry directory: %w", err)
 	}
 	// Core refuses final links and non-regular files. Its lease assumes a stable parent.
-	return lockx.Acquire(filepath.Join(dir, "hooks.lock"))
+	return lockx.Acquire(filepath.Join(dir, ".lock"), "outflow hooks")
 }
 
 func (s Store) gitPath(ctx context.Context, args ...string) (string, error) {

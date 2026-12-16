@@ -282,7 +282,7 @@ func TestRestageEmptyRefusalUsesEffectiveIndexOnly(t *testing.T) {
 	stage(t, repo, "a.txt")
 	runGit(t, repo, "commit", "-m", "base")
 
-	alternate := filepath.Join(repo.GitDir, "outgit-alternate-index")
+	alternate := filepath.Join(repo.GitDir, "outflow-alternate-index")
 	runGitIndex(t, repo, alternate, "read-tree", "HEAD")
 	writeTestFile(t, root, "a.txt", "staged\n")
 	runGitIndex(t, repo, alternate, "add", "--", "a.txt")
@@ -335,7 +335,7 @@ func TestRestageEmptyRefusalComparesTemporaryCommitIndexToHead(t *testing.T) {
 	runGitIndex(t, repo, temporary, "add", "--", "a.txt")
 	defaultBefore := fileSHA(t, repo.IndexPath)
 	t.Setenv("GIT_INDEX_FILE", temporary)
-	t.Setenv("OUTGIT_INTERNAL_PRE_COMMIT", "1")
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
 
 	tx, err := Begin(ctx, repo, "temporary-commit-empty")
 	if err != nil {

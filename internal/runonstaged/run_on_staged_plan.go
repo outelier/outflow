@@ -11,7 +11,7 @@ import (
 
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/pathmatch"
-	"github.com/outelier/outgit/internal/config"
+	"github.com/outelier/outflow/internal/config"
 )
 
 const SchemaVersion = 1
@@ -19,6 +19,7 @@ const SchemaVersion = 1
 var (
 	evalSymlinks = filepath.EvalSymlinks
 	relativePath = filepath.Rel
+	statPath     = os.Stat
 )
 
 // ErrInvalidPlan marks invalid scopes, patterns, placeholders, cwd values, or
@@ -87,7 +88,13 @@ func BuildPlan(_ context.Context, repo gitx.Repository, cfg config.Config, files
 			return Plan{}, err
 		}
 	}
-	for _, task := range cfg.RunOnStaged.Tasks {
+	envs := make([]map[string]string, len(cfg.RunOnStaged.Tasks))
+	for i, task := range cfg.RunOnStaged.Tasks {
+		env, err := task.ResolveEnv()
+		if err != nil {
+			return Plan{}, invalid(err)
+		}
+		envs[i] = env
 		for _, command := range task.Commands {
 			if err := config.ValidateRunOnStagedCommand(command); err != nil {
 				return Plan{}, invalid(err)
@@ -100,7 +107,7 @@ func BuildPlan(_ context.Context, repo gitx.Repository, cfg config.Config, files
 	}
 	scoped := filterScopes(files, scopes, goos)
 	plan := Plan{Files: scoped, Tasks: []PlannedTask{}, Skipped: []Skipped{}}
-	for _, task := range cfg.RunOnStaged.Tasks {
+	for i, task := range cfg.RunOnStaged.Tasks {
 		matched, err := matchTask(task, scoped)
 		if err != nil {
 			return Plan{}, err
@@ -113,7 +120,7 @@ func BuildPlan(_ context.Context, repo gitx.Repository, cfg config.Config, files
 		if err != nil {
 			return Plan{}, err
 		}
-		env := effectiveEnv(os.Environ(), task.Env, goos)
+		env := effectiveEnv(os.Environ(), envs[i], goos)
 		commands, err := expandCommands(task, physicalRoot, cwd, matched, env, goos)
 		if err != nil {
 			return Plan{}, err
@@ -121,7 +128,7 @@ func BuildPlan(_ context.Context, repo gitx.Repository, cfg config.Config, files
 		plan.Tasks = append(plan.Tasks, PlannedTask{
 			Name:     task.Name,
 			Cwd:      cwd,
-			Env:      effectiveEnv(nil, task.Env, goos),
+			Env:      effectiveEnv(nil, envs[i], goos),
 			Commands: commands,
 			Matched:  matchedSet(matched),
 		})
@@ -250,6 +257,16 @@ func resolveTaskCwd(root, cwd, goos string) (string, error) {
 			return "", invalid(err)
 		}
 		return "", err
+	}
+	info, err := statPath(physical)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", invalid(errors.New("task cwd must be an existing directory"))
+		}
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", invalid(errors.New("task cwd must name a directory"))
 	}
 	return displayPath(physical, goos), nil
 }

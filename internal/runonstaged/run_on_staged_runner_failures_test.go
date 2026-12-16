@@ -32,18 +32,18 @@ import (
 
 	"github.com/outelier/core/execx"
 	"github.com/outelier/core/gitx"
-	"github.com/outelier/outgit/internal/runonstaged/txn"
-	"github.com/outelier/outgit/internal/testgit"
+	"github.com/outelier/outflow/internal/runonstaged/txn"
+	"github.com/outelier/outflow/internal/testgit"
 )
 
 const (
-	runnerFakeGitFixtureEnv      = "OUTGIT_RUNNER_FAKE_GIT"
-	runnerFakeGitRealEnv         = "OUTGIT_RUNNER_FAKE_GIT_REAL"
-	runnerFakeGitModeEnv         = "OUTGIT_RUNNER_FAKE_GIT_MODE"
-	runnerFakeGitMatchEnv        = "OUTGIT_RUNNER_FAKE_GIT_MATCH"
-	runnerFakeGitJournalEnv      = "OUTGIT_RUNNER_FAKE_GIT_JOURNAL"
-	runnerFakeGitPhaseEnv        = "OUTGIT_RUNNER_FAKE_GIT_PHASE"
-	runnerFakeGitOriginalPathEnv = "OUTGIT_RUNNER_FAKE_GIT_ORIGINAL_PATH"
+	runnerFakeGitFixtureEnv      = "OUTFLOW_RUNNER_FAKE_GIT"
+	runnerFakeGitRealEnv         = "OUTFLOW_RUNNER_FAKE_GIT_REAL"
+	runnerFakeGitModeEnv         = "OUTFLOW_RUNNER_FAKE_GIT_MODE"
+	runnerFakeGitMatchEnv        = "OUTFLOW_RUNNER_FAKE_GIT_MATCH"
+	runnerFakeGitJournalEnv      = "OUTFLOW_RUNNER_FAKE_GIT_JOURNAL"
+	runnerFakeGitPhaseEnv        = "OUTFLOW_RUNNER_FAKE_GIT_PHASE"
+	runnerFakeGitOriginalPathEnv = "OUTFLOW_RUNNER_FAKE_GIT_ORIGINAL_PATH"
 )
 
 var (
@@ -108,7 +108,7 @@ func setupRunnerFakeGit() error {
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "outgit-runner-fake-git-")
+	dir, err := os.MkdirTemp("", "outflow-runner-fake-git-")
 	if err != nil {
 		return err
 	}
@@ -294,7 +294,7 @@ func runnerFixtureEnvKey(key string) bool {
 
 func readRunnerJournal(t *testing.T, repo gitx.Repository) txn.Journal {
 	t.Helper()
-	path := gitPathOf(t, repo, "outgit/run-on-staged/journal.json")
+	path := gitPathOf(t, repo, ".outflow/run-on-staged/journal.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read journal: %v", err)
@@ -312,7 +312,7 @@ func requireRunnerBackup(t *testing.T, repo gitx.Repository, want []byte) {
 	if len(entries) != 1 {
 		t.Fatalf("transaction entries = %v, want one retained directory", entries)
 	}
-	path := filepath.Join(gitPathOf(t, repo, "outgit/run-on-staged/txn"), entries[0], "index.backup")
+	path := filepath.Join(gitPathOf(t, repo, ".outflow/run-on-staged/txn"), entries[0], "index.backup")
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read index backup: %v", err)
@@ -325,7 +325,7 @@ func requireRunnerBackup(t *testing.T, repo gitx.Repository, want []byte) {
 func runnerFakeGitEnv(t *testing.T, repo gitx.Repository, phase string) map[string]string {
 	t.Helper()
 	return map[string]string{
-		runnerFakeGitJournalEnv: gitPathOf(t, repo, "outgit/run-on-staged/journal.json"),
+		runnerFakeGitJournalEnv: gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"),
 		runnerFakeGitPhaseEnv:   phase,
 	}
 }
@@ -367,7 +367,7 @@ func TestRunReplanFailureUnderLease(t *testing.T) {
 		if got := readStagedFile(t, root, "a.txt"); got != "staged\n" {
 			t.Fatalf("worktree = %q", got)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 		if entries := transactionEntries(t, repo); len(entries) != 0 {
 			t.Fatalf("transaction directories remain: %v", entries)
 		}
@@ -440,7 +440,7 @@ func TestRunReplanEmptyUnderLease(t *testing.T) {
 		if got := readStagedFile(t, root, "a.txt"); got != "staged\n" {
 			t.Fatalf("worktree = %q", got)
 		}
-		mustNotExist(t, gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+		mustNotExist(t, gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 		if entries := transactionEntries(t, repo); len(entries) != 0 {
 			t.Fatalf("transaction directories remain: %v", entries)
 		}
@@ -755,7 +755,7 @@ func TestRunCommitJournalFailureRetainsRecoveryData(t *testing.T) {
 	if got := readStagedFile(t, root, "a.txt"); got != "formatted staged\n" {
 		t.Fatalf("worktree = %q, want the verified worktree", got)
 	}
-	info, err := os.Lstat(gitPathOf(t, repo, "outgit/run-on-staged/journal.json"))
+	info, err := os.Lstat(gitPathOf(t, repo, ".outflow/run-on-staged/journal.json"))
 	if err != nil {
 		t.Fatalf("journal path was removed: %v", err)
 	}

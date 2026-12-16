@@ -35,17 +35,26 @@ func Load(workDir, explicit string) (Config, error) {
 // LoadAt keeps configuration discovery at workDir while validating task paths
 // against gitRoot, so a nested --cwd does not redefine the task directory.
 func LoadAt(workDir, explicit, gitRoot string) (Config, error) {
-	value, err := coreconfig.Load[wireConfig](coreconfig.Options{
+	var result Config
+	_, err := coreconfig.Load[wireConfig](coreconfig.Options{
 		CWD:  workDir,
 		Path: explicit,
-		Tool: "outgit",
+		Tool: "outflow",
 	}, func(value wireConfig) error {
-		return normalize(value).Validate(gitRoot)
+		normalized, err := normalize(value)
+		if err != nil {
+			return err
+		}
+		if err := normalized.Validate(gitRoot); err != nil {
+			return err
+		}
+		result = normalized
+		return nil
 	})
 	if err != nil {
 		return Config{}, err
 	}
-	return normalize(value), nil
+	return result, nil
 }
 
 func (c Config) Validate(workDir string) error {
@@ -117,20 +126,29 @@ func (c Config) HookNames() []string {
 }
 
 func Decode(section []byte, workDir string) (Config, error) {
-	value, err := coreconfig.Decode[wireConfig](section, func(value wireConfig) error {
-		return normalize(value).Validate(workDir)
+	var result Config
+	_, err := coreconfig.Decode[wireConfig](section, func(value wireConfig) error {
+		normalized, err := normalize(value)
+		if err != nil {
+			return err
+		}
+		if err := normalized.Validate(workDir); err != nil {
+			return err
+		}
+		result = normalized
+		return nil
 	})
 	if err != nil {
 		return Config{}, err
 	}
-	return normalize(value), nil
+	return result, nil
 }
 
 func Starter() []byte {
 	return append([]byte(nil), starter...)
 }
 
-func normalize(value wireConfig) Config {
+func normalize(value wireConfig) (Config, error) {
 	concurrency := 4
 	if value.RunOnStaged.Concurrency != nil {
 		concurrency = *value.RunOnStaged.Concurrency
@@ -138,11 +156,29 @@ func normalize(value wireConfig) Config {
 	if value.Hooks == nil {
 		value.Hooks = Hooks{}
 	}
+	var tasks []RunOnStagedTask
+	if value.RunOnStaged.Tasks != nil {
+		tasks = make([]RunOnStagedTask, 0, len(value.RunOnStaged.Tasks))
+		for i, task := range value.RunOnStaged.Tasks {
+			env, err := coreconfig.ParseEnv(&task.Env)
+			if err != nil {
+				return Config{}, fmt.Errorf("run-on-staged.tasks[%d].env: %w", i, err)
+			}
+			tasks = append(tasks, RunOnStagedTask{
+				Name:     task.Name,
+				Include:  task.Include,
+				Exclude:  task.Exclude,
+				Cwd:      task.Cwd,
+				Env:      env,
+				Commands: task.Commands,
+			})
+		}
+	}
 	return Config{
 		Version:     value.Version,
-		RunOnStaged: RunOnStaged{Concurrency: concurrency, Tasks: value.RunOnStaged.Tasks},
+		RunOnStaged: RunOnStaged{Concurrency: concurrency, Tasks: tasks},
 		Hooks:       value.Hooks,
-	}
+	}, nil
 }
 
 func validateConfig(value Config, workDir string) error {
