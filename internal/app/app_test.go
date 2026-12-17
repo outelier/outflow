@@ -641,6 +641,28 @@ func TestDoctorHookPathStatAndNoOwnershipInference(t *testing.T) {
 		}
 	})
 
+	t.Run("fails when hooks path stat returns a non-not-exist error", func(t *testing.T) {
+		dir := initRepository(t)
+		writeStarter(t, dir)
+		invalidPath := filepath.Join(dir, "invalid\x00hooks")
+		if _, err := os.Stat(invalidPath); err == nil {
+			t.Fatalf("os.Stat(%q) unexpectedly succeeded", invalidPath)
+		} else if os.IsNotExist(err) || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want a non-not-exist error", invalidPath, err)
+		}
+		a := New("devel").(*App)
+		a.hooksPath = func(context.Context, gitx.Repository) ([]byte, error) {
+			return []byte(invalidPath), nil
+		}
+		report, err := a.Doctor(context.Background(), cli.Invocation{CWD: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if check := checkNamed(t, report, "hooks"); check.Status != "fail" || check.Detail != "hooks path is inaccessible" {
+			t.Fatalf("invalid hooks check = %#v", check)
+		}
+	})
+
 	t.Run("ignores wrapper ownership and registry validity", func(t *testing.T) {
 		dir := initRepository(t)
 		writeStarter(t, dir)
