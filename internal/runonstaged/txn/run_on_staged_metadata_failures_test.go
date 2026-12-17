@@ -239,7 +239,7 @@ func TestEntriesForReportsMissingAndMalformedIndexes(t *testing.T) {
 		t.Fatalf("entriesFor(missing) = %#v, %v; want nil, nil", list, err)
 	}
 	if got, err := empty.allEntries(ctx, missing); err != nil || len(got) != 0 {
-		t.Fatalf("allEntries(missing) = %#v, %v; want empty map", got, err)
+		t.Fatalf("allEntries(missing) = %#v, %v; want no entries", got, err)
 	}
 	if got, err := empty.indexOIDs(ctx, nil); err != nil || len(got) != 0 {
 		t.Fatalf("indexOIDs(empty) = %#v, %v; want empty map", got, err)
@@ -480,8 +480,19 @@ func TestUnmergedIndexEntriesFailClosed(t *testing.T) {
 	if _, err := txn.validateIndexedPaths(ctx, []string{"conflict.txt"}); !errors.Is(err, ErrRecoveryRequired) {
 		t.Fatalf("validateIndexedPaths(unmerged) = %v, want ErrRecoveryRequired", err)
 	}
-	if _, err := txn.allEntries(ctx, repo.IndexPath); !errors.Is(err, ErrRecoveryRequired) {
-		t.Fatalf("allEntries(unmerged) = %v, want ErrRecoveryRequired", err)
+	entries, err := txn.allEntries(ctx, repo.IndexPath)
+	if err != nil {
+		t.Fatalf("allEntries(unmerged) = %v, want every stage preserved", err)
+	}
+	stages := make(map[string]int)
+	for _, entry := range entries {
+		if entry.Path != "conflict.txt" {
+			t.Fatalf("allEntries(unmerged) entry = %+v, want conflict.txt", entry)
+		}
+		stages[entry.Stage]++
+	}
+	if len(entries) != 3 || stages["1"] != 1 || stages["2"] != 1 || stages["3"] != 1 {
+		t.Fatalf("allEntries(unmerged) = %+v, want stages 1 through 3", entries)
 	}
 	if _, err := txn.indexOIDs(ctx, []string{"conflict.txt"}); !errors.Is(err, ErrRecoveryRequired) {
 		t.Fatalf("indexOIDs(unmerged) = %v, want ErrRecoveryRequired", err)

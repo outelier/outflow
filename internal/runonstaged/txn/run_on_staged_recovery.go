@@ -140,6 +140,10 @@ func (t *Transaction) recoverEffectiveIndex(ctx context.Context, journal Journal
 		t.Verified.Branch != t.Original.Branch || !equalMaps(t.Verified.Merge, t.Original.Merge) {
 		return recoveryf("verified checkpoint does not describe the original repository state")
 	}
+	if err := t.validateVerifiedRecoveryCheckpoint(t.matched); err != nil {
+		return err
+	}
+
 	if err := t.checkIndexState(); err != nil {
 		return err
 	}
@@ -158,6 +162,75 @@ func (t *Transaction) recoverEffectiveIndex(ctx context.Context, journal Journal
 		return err
 	}
 	return t.restoreWithJournal(ctx, journal, compare, len(changes) != 0)
+}
+
+var validCheckpointModes = map[string]struct{}{
+	"100644": {},
+	"100755": {},
+}
+
+// validateVerifiedRecoveryCheckpoint enforces the complete verified checkpoint
+// shape before recovery may compare or replace its worktree evidence. Every
+// matched path must have recorded worktree, mode, permission, and index
+// evidence, the checkpoint must not carry evidence outside the matched set, and
+// permissions and object IDs must be well formed.
+func (t *Transaction) validateVerifiedRecoveryCheckpoint(paths []string) error {
+	cp := t.Verified
+	for _, path := range paths {
+		worktree, ok := cp.Worktree[path]
+		if !ok {
+			return recoveryf("verified checkpoint is missing the worktree entry for %q", path)
+		}
+		if worktree != "" {
+			if err := validateIndexOID(worktree); err != nil {
+				return recoveryf("verified checkpoint worktree entry for %q is invalid: %v", path, err)
+			}
+		}
+		mode, ok := cp.Modes[path]
+		if !ok {
+			return recoveryf("verified checkpoint is missing the mode entry for %q", path)
+		}
+		if worktree == "" {
+			if mode != "" {
+				return recoveryf("verified checkpoint mode for %q is inconsistent with a deleted path", path)
+			}
+		} else if _, valid := validCheckpointModes[mode]; !valid {
+			return recoveryf("verified checkpoint mode for %q is invalid: %q", path, mode)
+		}
+		perm, ok := cp.Perms[path]
+		if !ok || worktree != "" && perm == "" {
+			return recoveryf("no recorded permission for %q in verified checkpoint permissions", path)
+		}
+		if worktree == "" {
+			if perm != "" {
+				return recoveryf("verified checkpoint permission for %q is inconsistent with a deleted path", path)
+			}
+		} else if _, err := decodePerm(perm); err != nil {
+			return recoveryf("invalid recorded permission %q for %q: %v", perm, path, err)
+		}
+		oid, ok := cp.OIDs[path]
+		if !ok {
+			return recoveryf("last verified index entry for %q is not proven", path)
+		}
+		if oid != "" {
+			if err := validateIndexOID(oid); err != nil {
+				return recoveryf("last verified index entry for %q is not proven: %v", path, err)
+			}
+		}
+	}
+	if len(cp.Worktree) != len(paths) {
+		return recoveryf("verified checkpoint contains worktree evidence outside the matched paths")
+	}
+	if len(cp.Modes) != len(paths) {
+		return recoveryf("verified checkpoint contains mode evidence outside the matched paths")
+	}
+	if len(cp.Perms) != len(paths) {
+		return recoveryf("verified checkpoint contains permission evidence outside the matched paths")
+	}
+	if len(cp.OIDs) != len(paths) {
+		return recoveryf("verified checkpoint contains index evidence outside the matched paths")
+	}
+	return nil
 }
 
 func (t *Transaction) rollbackComparison(ctx context.Context) (func(context.Context) ([]IndexEntry, error), error) {
@@ -182,19 +255,45 @@ func (t *Transaction) rollbackComparison(ctx context.Context) (func(context.Cont
 			return nil, err
 		}
 		if err := t.verifyMatchedWorktree(ctx, t.Verified); err != nil {
-			return nil, err
+			if originalErr := t.verifyOriginalRecoveryState(ctx, original); originalErr != nil {
+				return nil, originalErr
+			}
+			t.Verified.Worktree = cloneMap(t.Original.Worktree)
+			t.Verified.Modes = cloneMap(t.Original.Modes)
+			t.Verified.Perms = cloneMap(t.Original.Perms)
 		}
 		observed, err := t.matchedIndexEntries(ctx, t.matched)
 		if err != nil {
 			return nil, err
 		}
 		for _, path := range t.matched {
-			if oid, known := t.Verified.OIDs[path]; !known || observed[path].OID != oid {
+			if observed[path].OID != t.Verified.OIDs[path] {
 				return nil, recoveryf("last verified index entry for %q is not proven", path)
 			}
 		}
 		return t.reconciliationChanges(ctx, t.matched, observed, original)
 	}, nil
+}
+
+// verifyOriginalRecoveryState independently proves that recovery already
+// restored the exact recorded original state. The caller has validated the
+// backup digest and original objects, and compareProtected already compared the
+// protected Git state with the verified checkpoint, which the journal proves
+// matches the original. This proof verifies the matched worktree, re-reads the
+// matched entries, and checks that all unrelated entries still match the backup;
+// it relies on neither the intended checkpoint nor the recovered index digest.
+func (t *Transaction) verifyOriginalRecoveryState(ctx context.Context, original map[string]IndexEntry) error {
+	if err := t.verifyMatchedWorktree(ctx, t.Original); err != nil {
+		return err
+	}
+	observed, err := t.matchedIndexEntries(ctx, t.matched)
+	if err != nil {
+		return recoveryf("inspect recovered matched index entries: %v", err)
+	}
+	if !maps.Equal(original, observed) {
+		return recoveryf("recovered index does not match the original staged entries")
+	}
+	return t.verifyUnrelatedIndex(ctx)
 }
 
 func (t *Transaction) restoreWithJournal(ctx context.Context, journal Journal, compare func(context.Context) ([]IndexEntry, error), changeIndex bool) error {

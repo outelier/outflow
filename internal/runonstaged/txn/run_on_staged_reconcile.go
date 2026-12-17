@@ -40,13 +40,11 @@ var privateGitOptions = []string{
 
 // privateGit runs Git with an isolated object directory and without ambient
 // alternates. execx.Env cannot remove variables, so this helper builds a
-// filtered full environment directly.
+// filtered full environment directly. It never creates the transaction
+// directory: only the object-writing callers initialize private storage.
 func (t *Transaction) privateGit(ctx context.Context, in io.Reader, out io.Writer, argv ...string) error {
 	if out == nil {
 		out = io.Discard
-	}
-	if err := os.MkdirAll(t.objectsDir(), 0o700); err != nil {
-		return err
 	}
 	env := os.Environ()
 	for _, key := range []string{"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH"} {
@@ -83,6 +81,9 @@ func (t *Transaction) privateGit(ctx context.Context, in io.Reader, out io.Write
 func (t *Transaction) rawOID(ctx context.Context, file string, write bool) (string, error) {
 	argv := []string{"hash-object"}
 	if write {
+		if err := os.MkdirAll(t.objectsDir(), 0o700); err != nil {
+			return "", err
+		}
 		argv = append(argv, "-w")
 	}
 	argv = append(argv, "--no-filters", "--", file)

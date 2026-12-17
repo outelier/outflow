@@ -402,24 +402,16 @@ func (t *Transaction) entriesFor(ctx context.Context, indexPath string, paths []
 	return entries, nil
 }
 
-func (t *Transaction) allEntries(ctx context.Context, indexPath string) (map[string]IndexEntry, error) {
+// allEntries returns every effective-index entry, preserving each stage of an
+// unmerged path. Unrelated unmerged paths are omitted from discovery, but their
+// unchanged entries must still be compared without collapsing stages.
+func (t *Transaction) allEntries(ctx context.Context, indexPath string) ([]IndexEntry, error) {
 	if _, err := os.Stat(indexPath); errors.Is(err, os.ErrNotExist) {
-		return map[string]IndexEntry{}, nil
+		return nil, nil
 	} else if err != nil {
 		return nil, err
 	}
-	list, err := t.entriesFor(ctx, indexPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[string]IndexEntry, len(list))
-	for _, entry := range list {
-		if _, duplicate := result[entry.Path]; duplicate {
-			return nil, recoveryf("effective index has multiple entries for %q", entry.Path)
-		}
-		result[entry.Path] = entry
-	}
-	return result, nil
+	return t.entriesFor(ctx, indexPath, nil)
 }
 
 func (t *Transaction) indexOIDs(ctx context.Context, paths []string) (map[string]string, error) {

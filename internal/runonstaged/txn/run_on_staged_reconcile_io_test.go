@@ -8,6 +8,7 @@ package txn
 // impossible to observe.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -48,16 +49,27 @@ func TestPrivateGitRejectsObstructedObjectDirectoryAndCancellation(t *testing.T)
 		}
 	})
 
-	t.Run("objects directory obstructed by a regular file", func(t *testing.T) {
-		txn, _ := startReconcileTransaction(t, "private-git-objects-blocked")
+	t.Run("read-only hash ignores obstruction while object write rejects it", func(t *testing.T) {
+		txn, root := startReconcileTransaction(t, "private-git-objects-blocked")
+		writeTestFile(t, root, "a.txt", "base\n")
 		if err := os.MkdirAll(txn.reconcileDir(), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(txn.objectsDir(), []byte("not a directory"), 0o600); err != nil {
+		obstruction := []byte("not a directory")
+		if err := os.WriteFile(txn.objectsDir(), obstruction, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := txn.privateGit(ctx, nil, nil, "hash-object", "--no-filters", "--", "a.txt"); err == nil {
-			t.Fatal("privateGit accepted an obstructed private object directory")
+		if err := txn.privateGit(ctx, nil, nil, "hash-object", "--no-filters", "--", "a.txt"); err != nil {
+			t.Fatalf("read-only privateGit failed on obstruction: %v", err)
+		}
+		if got := fileBytes(t, txn.objectsDir()); !bytes.Equal(got, obstruction) {
+			t.Fatalf("read-only privateGit changed the obstruction to %q", got)
+		}
+		if _, err := txn.rawOID(ctx, "a.txt", true); err == nil {
+			t.Fatal("rawOID accepted an obstructed private object directory")
+		}
+		if got := fileBytes(t, txn.objectsDir()); !bytes.Equal(got, obstruction) {
+			t.Fatalf("rawOID write changed the obstruction to %q", got)
 		}
 	})
 

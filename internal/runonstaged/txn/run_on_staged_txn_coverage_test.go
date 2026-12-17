@@ -773,6 +773,12 @@ func TestVerifyUnrelatedIndexRefusals(t *testing.T) {
 		runGitIndex(t, *tx.Repo, tx.IndexPath, "--literal-pathspecs", "add", "--", "c.txt")
 		requireRecovery(t, tx.verifyUnrelatedIndex(ctx), `gained the unrelated entry "c.txt"`)
 	})
+
+	t.Run("removed unrelated entry", func(t *testing.T) {
+		_, _, tx := phasePrepared(t, "unrelated-removed-entry")
+		runGitIndex(t, *tx.Repo, tx.IndexPath, "update-index", "--force-remove", "--", "b.txt")
+		requireRecovery(t, tx.verifyUnrelatedIndex(ctx), `index entry "b.txt" changed outside the matched set`)
+	})
 }
 
 func TestRestoreUnstagedRefusals(t *testing.T) {

@@ -1008,20 +1008,32 @@ func (t *Transaction) verifyUnrelatedIndex(ctx context.Context) error {
 	for _, path := range t.matched {
 		matched[path] = struct{}{}
 	}
-	for path, entry := range base {
-		if _, ok := matched[path]; ok {
+	type entryKey struct {
+		path  string
+		stage string
+	}
+	baseByStage := make(map[entryKey]IndexEntry, len(base))
+	for _, entry := range base {
+		if _, ok := matched[entry.Path]; ok {
 			continue
 		}
-		if current[path] != entry {
-			return recoveryf("index entry %q changed outside the matched set", path)
+		baseByStage[entryKey{path: entry.Path, stage: entry.Stage}] = entry
+	}
+	currentByStage := make(map[entryKey]IndexEntry, len(current))
+	for _, entry := range current {
+		if _, ok := matched[entry.Path]; ok {
+			continue
+		}
+		currentByStage[entryKey{path: entry.Path, stage: entry.Stage}] = entry
+	}
+	for key, entry := range baseByStage {
+		if currentByStage[key] != entry {
+			return recoveryf("index entry %q changed outside the matched set", key.path)
 		}
 	}
-	for path := range current {
-		if _, ok := matched[path]; ok {
-			continue
-		}
-		if _, ok := base[path]; !ok {
-			return recoveryf("index gained the unrelated entry %q", path)
+	for key := range currentByStage {
+		if _, ok := baseByStage[key]; !ok {
+			return recoveryf("index gained the unrelated entry %q", key.path)
 		}
 	}
 	return nil
