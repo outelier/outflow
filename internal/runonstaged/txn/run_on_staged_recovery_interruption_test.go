@@ -16,26 +16,42 @@ import (
 	"github.com/outelier/core/gitx"
 )
 
+// interruptedRestageIndexFixture builds an interrupted restaging transaction
+// against a disposable real-Git repository. The alternate role passes the
+// explicit standalone index on a local repository value instead of changing the
+// process environment, and the returned repository keeps its default index.
 func interruptedRestageIndexFixture(t *testing.T, alternate bool, id string) (string, gitx.Repository, *Transaction, string, []byte) {
 	t.Helper()
 	root, repo := seedRepository(t, seedCommittedOriginal)
 	defaultBefore := fileBytes(t, repo.IndexPath)
 	indexPath := repo.IndexPath
+	role := IndexReal
 	if alternate {
 		indexPath = filepath.Join(t.TempDir(), "alternate-index")
 		runGitIndex(t, repo, indexPath, "read-tree", "HEAD")
 		writeTestFile(t, root, "a.txt", "staged\n")
 		runGitIndex(t, repo, indexPath, "add", "--", "a.txt")
-		t.Setenv("GIT_INDEX_FILE", indexPath)
+		role = IndexAlternateStandalone
 	} else {
 		writeTestFile(t, root, "a.txt", "staged\n")
 		stage(t, repo, "a.txt")
 	}
-	tx, err := Begin(t.Context(), repo, id)
+	if got := EffectiveIndexPath(repo); got != filepath.Clean(repo.IndexPath) {
+		t.Fatalf("fixture default repository effective index = %q, want %q", got, filepath.Clean(repo.IndexPath))
+	}
+	transactionRepo := repo
+	transactionRepo.IndexPath = indexPath
+	if got := EffectiveIndexPath(transactionRepo); got != filepath.Clean(indexPath) {
+		t.Fatalf("fixture transaction effective index = %q, want %q", got, filepath.Clean(indexPath))
+	}
+	tx, err := Begin(t.Context(), transactionRepo, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tx.Close() })
+	if tx.IndexPath != filepath.Clean(indexPath) || tx.IndexRole != role {
+		t.Fatalf("fixture transaction index = %q (%s), want %q (%s)", tx.IndexPath, tx.IndexRole, filepath.Clean(indexPath), role)
+	}
 	if err := tx.Prepare(t.Context(), []string{"a.txt"}); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +71,13 @@ func interruptedRestageIndexFixture(t *testing.T, alternate bool, id string) (st
 	if err := tx.Close(); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GIT_INDEX_FILE", "")
+	if alternate && !bytes.Equal(fileBytes(t, repo.IndexPath), defaultBefore) {
+		t.Fatal("fixture changed the returned repository's default index")
+	}
+	journal := mustReadJournal(t, tx.journalPath)
+	if journal.IndexRole != role || journal.Original.IndexPath != filepath.Clean(indexPath) {
+		t.Fatalf("fixture journal index = %q (%s), want %q (%s)", journal.Original.IndexPath, journal.IndexRole, filepath.Clean(indexPath), role)
+	}
 	return root, repo, tx, indexPath, defaultBefore
 }
 

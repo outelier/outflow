@@ -72,8 +72,6 @@ func requireRecoveryPreviewUnchanged(t *testing.T, tx *Transaction, indexPath st
 }
 
 func TestRecoverDryRunDoesNotCreateMissingPrivateObjectDirectory(t *testing.T) {
-	// The alternate-index fixture calls t.Setenv, which cannot run in parallel
-	// tests or tests with parallel ancestors, so this test stays sequential.
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {

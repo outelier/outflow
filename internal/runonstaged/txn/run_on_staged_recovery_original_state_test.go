@@ -172,6 +172,7 @@ func TestRecoverResumesOriginalStateAfterInterruptedWorktreeRestore(t *testing.T
 }
 
 func TestRecoverRefusesUnprovenOriginalStateEvidence(t *testing.T) {
+	parallelLeaseTest(t)
 	cases := []struct {
 		name   string
 		mutate func(t *testing.T, root string, repo gitx.Repository, tx *Transaction, indexPath string)
@@ -385,6 +386,7 @@ func TestRecoverRefusesUnprovenOriginalStateEvidence(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(role+"/"+tc.name, func(t *testing.T) {
+				parallelLeaseTest(t)
 				root, repo, tx, indexPath, _ := interruptedOriginalRecoveryFixture(t, alternate, "unproven-original-"+role+"-"+tc.name)
 				tc.mutate(t, root, repo, tx, indexPath)
 				journalBefore := fileBytes(t, tx.journalPath)
