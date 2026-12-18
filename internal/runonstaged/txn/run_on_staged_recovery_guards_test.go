@@ -81,6 +81,22 @@ func requireRecoveryGuardPreserved(t *testing.T, journalPath, backupPath, indexP
 	}
 }
 
+// withSharedRecoveryGuardBaseline runs one verified journal-only refusal case
+// against a parent-owned baseline. It verifies the exact baseline evidence
+// before mutation, restores the exact journal bytes in cleanup even when the
+// case fails, and revalidates every baseline file after cleanup.
+func withSharedRecoveryGuardBaseline(t *testing.T, name string, baseline *sharedRecoveryBaseline, run func()) {
+	t.Helper()
+	if !baseline.matches(t, "before "+name) {
+		t.FailNow()
+	}
+	t.Cleanup(func() {
+		baseline.restoreJournal(t)
+		baseline.matches(t, "after "+name+" cleanup")
+	})
+	run()
+}
+
 func TestRecoverRefusesPreparedStateDrift(t *testing.T) {
 	parallelLeaseTest(t)
 	for _, stageChange := range []bool{false, true} {
@@ -165,22 +181,24 @@ func TestRecoverRefusesRedirectedTransactionRootWithoutJournal(t *testing.T) {
 
 func TestRecoverRejectsUnknownPhase(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	for _, dry := range []bool{false, true} {
 		name := "live"
 		if dry {
 			name = "dry"
 		}
 		t.Run(name, func(t *testing.T) {
-			_, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Phase = "unknown-phase" })
-			journal := fileBytes(t, tx.journalPath)
-			got, err := Recover(t.Context(), repo, dry)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
-				t.Fatalf("unknown phase = %+v, %v; want recovery required", got, err)
-			}
-			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-				t.Fatal("unknown-phase refusal changed the journal")
-			}
+			withSharedRecoveryGuardBaseline(t, name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, func(j *Journal) { j.Phase = "unknown-phase" })
+				journal := fileBytes(t, baseline.tx.journalPath)
+				got, err := Recover(t.Context(), baseline.repo, dry)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+					t.Fatalf("unknown phase = %+v, %v; want recovery required", got, err)
+				}
+				if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+					t.Fatal("unknown-phase refusal changed the journal")
+				}
+			})
 		})
 	}
 }
@@ -210,6 +228,7 @@ func TestRecoverRejectsMissingJournalWithTransactionDirectory(t *testing.T) {
 
 func TestRecoverRejectsInvalidJournalDiagnostics(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	cases := []struct {
 		name   string
 		mutate func(*Journal)
@@ -220,22 +239,24 @@ func TestRecoverRejectsInvalidJournalDiagnostics(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, tc.mutate)
-			journal := fileBytes(t, tx.journalPath)
-			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "lacks transaction diagnostics") {
-				t.Fatalf("invalid diagnostics = %+v, %v", got, err)
-			}
-			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-				t.Fatal("diagnostics refusal changed the journal")
-			}
+			withSharedRecoveryGuardBaseline(t, tc.name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, tc.mutate)
+				journal := fileBytes(t, baseline.tx.journalPath)
+				got, err := Recover(t.Context(), baseline.repo, false)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "lacks transaction diagnostics") {
+					t.Fatalf("invalid diagnostics = %+v, %v", got, err)
+				}
+				if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+					t.Fatal("diagnostics refusal changed the journal")
+				}
+			})
 		})
 	}
 }
 
 func TestRecoverRejectsMismatchedJournalIdentity(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	cases := []struct {
 		name   string
 		mutate func(*Journal)
@@ -246,16 +267,17 @@ func TestRecoverRejectsMismatchedJournalIdentity(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, tc.mutate)
-			journal := fileBytes(t, tx.journalPath)
-			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
-				t.Fatalf("mismatched identity = %+v, %v", got, err)
-			}
-			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-				t.Fatal("identity refusal changed the journal")
-			}
+			withSharedRecoveryGuardBaseline(t, tc.name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, tc.mutate)
+				journal := fileBytes(t, baseline.tx.journalPath)
+				got, err := Recover(t.Context(), baseline.repo, false)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+					t.Fatalf("mismatched identity = %+v, %v", got, err)
+				}
+				if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+					t.Fatal("identity refusal changed the journal")
+				}
+			})
 		})
 	}
 }
@@ -406,6 +428,7 @@ func TestRecoverPreparedWithoutMatchedPathsCleansUp(t *testing.T) {
 
 func TestRecoverEffectiveIndexRoleGuard(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	cases := []struct {
 		name string
 		role string
@@ -417,22 +440,24 @@ func TestRecoverEffectiveIndexRoleGuard(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.IndexRole = tc.role })
-			journal := fileBytes(t, tx.journalPath)
-			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("role %q = %+v, %v; want %q", tc.role, got, err, tc.want)
-			}
-			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-				t.Fatal("role refusal changed the journal")
-			}
+			withSharedRecoveryGuardBaseline(t, tc.name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, func(j *Journal) { j.IndexRole = tc.role })
+				journal := fileBytes(t, baseline.tx.journalPath)
+				got, err := Recover(t.Context(), baseline.repo, false)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("role %q = %+v, %v; want %q", tc.role, got, err, tc.want)
+				}
+				if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+					t.Fatal("role refusal changed the journal")
+				}
+			})
 		})
 	}
 }
 
 func TestRecoverEffectiveIndexPathGuards(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	unsafe := []struct {
 		name string
 		path func(string) string
@@ -445,40 +470,44 @@ func TestRecoverEffectiveIndexPathGuards(t *testing.T) {
 		{"empty", func(string) string { return "" }},
 	}
 	for _, tc := range unsafe {
-		t.Run("unsafe_"+tc.name, func(t *testing.T) {
-			_, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) {
-				j.Original.IndexPath = tc.path(j.Original.IndexPath)
+		name := "unsafe_" + tc.name
+		t.Run(name, func(t *testing.T) {
+			withSharedRecoveryGuardBaseline(t, name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, func(j *Journal) {
+					j.Original.IndexPath = tc.path(j.Original.IndexPath)
+				})
+				journal := fileBytes(t, baseline.tx.journalPath)
+				got, err := Recover(t.Context(), baseline.repo, false)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "unsafe recorded effective index") {
+					t.Fatalf("unsafe index path = %+v, %v", got, err)
+				}
+				if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+					t.Fatal("unsafe-index refusal changed the journal")
+				}
 			})
-			journal := fileBytes(t, tx.journalPath)
-			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "unsafe recorded effective index") {
-				t.Fatalf("unsafe index path = %+v, %v", got, err)
-			}
-			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-				t.Fatal("unsafe-index refusal changed the journal")
-			}
 		})
 	}
 
 	t.Run("inconsistent_verified_index", func(t *testing.T) {
-		_, repo, tx := interruptedRestage(t)
-		mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) {
-			j.Verified.IndexPath = filepath.Join(t.TempDir(), "other-index")
+		withSharedRecoveryGuardBaseline(t, "inconsistent_verified_index", baseline, func() {
+			mutateRecoveryGuardJournal(t, baseline.tx.journalPath, func(j *Journal) {
+				j.Verified.IndexPath = filepath.Join(t.TempDir(), "other-index")
+			})
+			journal := fileBytes(t, baseline.tx.journalPath)
+			got, err := Recover(t.Context(), baseline.repo, false)
+			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "verified checkpoint does not describe") {
+				t.Fatalf("inconsistent verified index = %+v, %v", got, err)
+			}
+			if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+				t.Fatal("inconsistent-checkpoint refusal changed the journal")
+			}
 		})
-		journal := fileBytes(t, tx.journalPath)
-		got, err := Recover(t.Context(), repo, false)
-		if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "verified checkpoint does not describe") {
-			t.Fatalf("inconsistent verified index = %+v, %v", got, err)
-		}
-		if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-			t.Fatal("inconsistent-checkpoint refusal changed the journal")
-		}
 	})
 }
 
 func TestRecoverEffectiveIndexMatchedPathGuards(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	cases := []struct {
 		name  string
 		files []string
@@ -490,22 +519,24 @@ func TestRecoverEffectiveIndexMatchedPathGuards(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Files = tc.files })
-			journal := fileBytes(t, tx.journalPath)
-			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "invalid matched paths") {
-				t.Fatalf("matched paths %v = %+v, %v", tc.files, got, err)
-			}
-			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-				t.Fatal("matched-path refusal changed the journal")
-			}
+			withSharedRecoveryGuardBaseline(t, tc.name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, func(j *Journal) { j.Files = tc.files })
+				journal := fileBytes(t, baseline.tx.journalPath)
+				got, err := Recover(t.Context(), baseline.repo, false)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "invalid matched paths") {
+					t.Fatalf("matched paths %v = %+v, %v", tc.files, got, err)
+				}
+				if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+					t.Fatal("matched-path refusal changed the journal")
+				}
+			})
 		})
 	}
 }
 
 func TestRecoverEffectiveIndexCheckpointGuards(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	cases := []struct {
 		name   string
 		mutate func(*Journal)
@@ -515,16 +546,17 @@ func TestRecoverEffectiveIndexCheckpointGuards(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, tc.mutate)
-			journal := fileBytes(t, tx.journalPath)
-			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "missing the last verified checkpoint") {
-				t.Fatalf("checkpoint guard = %+v, %v", got, err)
-			}
-			if !bytes.Equal(journal, fileBytes(t, tx.journalPath)) {
-				t.Fatal("checkpoint refusal changed the journal")
-			}
+			withSharedRecoveryGuardBaseline(t, tc.name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, tc.mutate)
+				journal := fileBytes(t, baseline.tx.journalPath)
+				got, err := Recover(t.Context(), baseline.repo, false)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "missing the last verified checkpoint") {
+					t.Fatalf("checkpoint guard = %+v, %v", got, err)
+				}
+				if !bytes.Equal(journal, fileBytes(t, baseline.tx.journalPath)) {
+					t.Fatal("checkpoint refusal changed the journal")
+				}
+			})
 		})
 	}
 }
@@ -590,6 +622,7 @@ func TestRecoverEffectiveIndexComparisonPreparation(t *testing.T) {
 
 func TestRecoverEffectiveIndexOriginalObjectGuards(t *testing.T) {
 	parallelLeaseTest(t)
+	baseline := newSharedInterruptedRestageBaseline(t)
 	cases := []struct {
 		name     string
 		mutate   func(*Journal)
@@ -608,15 +641,16 @@ func TestRecoverEffectiveIndexOriginalObjectGuards(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			root, repo, tx := interruptedRestage(t)
-			mutateRecoveryGuardJournal(t, tx.journalPath, tc.mutate)
-			journal, index := fileBytes(t, tx.journalPath), fileBytes(t, repo.IndexPath)
-			worktree := readTestFile(t, root, "a.txt")
-			got, err := Recover(t.Context(), repo, false)
-			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), tc.fragment) {
-				t.Fatalf("original object guard = %+v, %v; want %q", got, err, tc.fragment)
-			}
-			requireRecoveryGuardPreserved(t, tx.journalPath, tx.backupPath, repo.IndexPath, journal, index, filepath.Join(root, "a.txt"), worktree)
+			withSharedRecoveryGuardBaseline(t, tc.name, baseline, func() {
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, tc.mutate)
+				journal, index := fileBytes(t, baseline.tx.journalPath), fileBytes(t, baseline.repo.IndexPath)
+				worktree := readTestFile(t, baseline.root, "a.txt")
+				got, err := Recover(t.Context(), baseline.repo, false)
+				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), tc.fragment) {
+					t.Fatalf("original object guard = %+v, %v; want %q", got, err, tc.fragment)
+				}
+				requireRecoveryGuardPreserved(t, baseline.tx.journalPath, baseline.tx.backupPath, baseline.repo.IndexPath, journal, index, filepath.Join(baseline.root, "a.txt"), worktree)
+			})
 		})
 	}
 }
