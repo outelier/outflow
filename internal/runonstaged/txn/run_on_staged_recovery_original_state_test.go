@@ -13,8 +13,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -117,12 +119,21 @@ type sharedRecoveryBaseline struct {
 	journal      []byte
 	backup       []byte
 	index        []byte
-	worktree     string
+	worktrees    map[string]string
 }
 
 func newSharedRecoveryBaseline(t *testing.T, alternate bool, id string) *sharedRecoveryBaseline {
 	t.Helper()
 	root, repo, tx, indexPath, _ := interruptedOriginalRecoveryFixture(t, alternate, id)
+	return newSharedRecoveryBaselineFrom(t, root, repo, tx, indexPath, "a.txt")
+}
+
+func newSharedRecoveryBaselineFrom(t *testing.T, root string, repo gitx.Repository, tx *Transaction, indexPath string, worktrees ...string) *sharedRecoveryBaseline {
+	t.Helper()
+	contents := make(map[string]string, len(worktrees))
+	for _, name := range worktrees {
+		contents[name] = readTestFile(t, root, name)
+	}
 	baseline := &sharedRecoveryBaseline{
 		root:         root,
 		repo:         repo,
@@ -132,7 +143,7 @@ func newSharedRecoveryBaseline(t *testing.T, alternate bool, id string) *sharedR
 		journal:      fileBytes(t, tx.journalPath),
 		backup:       fileBytes(t, tx.backupPath),
 		index:        fileBytes(t, indexPath),
-		worktree:     readTestFile(t, root, "a.txt"),
+		worktrees:    contents,
 	}
 	if !baseline.matches(t, "baseline creation") {
 		t.Fatal("shared recovery baseline is not internally consistent")
@@ -166,14 +177,17 @@ func (b *sharedRecoveryBaseline) matches(t *testing.T, when string) bool {
 			ok = false
 		}
 	}
-	got, err := os.ReadFile(filepath.Join(b.root, "a.txt"))
-	if err != nil {
-		t.Errorf("%s: read shared baseline worktree a.txt: %v", when, err)
-		return false
-	}
-	if string(got) != b.worktree {
-		t.Errorf("%s: shared baseline worktree a.txt = %q, want %q", when, got, b.worktree)
-		ok = false
+	for _, name := range slices.Sorted(maps.Keys(b.worktrees)) {
+		got, err := os.ReadFile(filepath.Join(b.root, filepath.FromSlash(name)))
+		if err != nil {
+			t.Errorf("%s: read shared baseline worktree %s: %v", when, name, err)
+			ok = false
+			continue
+		}
+		if want := b.worktrees[name]; string(got) != want {
+			t.Errorf("%s: shared baseline worktree %s = %q, want %q", when, name, got, want)
+			ok = false
+		}
 	}
 	return ok
 }

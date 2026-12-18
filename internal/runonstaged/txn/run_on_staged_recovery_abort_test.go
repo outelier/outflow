@@ -12,6 +12,11 @@ import (
 
 func verifiedAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal) {
 	t.Helper()
+	return verifiedAbortFixtureWithEnv(t, t.Setenv)
+}
+
+func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (gitx.Repository, *Transaction, Journal) {
+	t.Helper()
 	root, repo := seedRepository(t, seedCommittedBase)
 	paths := []string{"a.txt", "b.txt"}
 	for _, path := range paths {
@@ -22,8 +27,8 @@ func verifiedAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal)
 	if err := os.WriteFile(temp, fileBytes(t, repo.IndexPath), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GIT_INDEX_FILE", temp)
-	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
+	setenv("GIT_INDEX_FILE", temp)
+	setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
 	tx, err := Begin(t.Context(), repo, "just-aborted")
 	if err != nil {
 		t.Fatal(err)
@@ -52,87 +57,213 @@ func verifiedAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal)
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("GIT_INDEX_FILE", repo.IndexPath)
-	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
+	setenv("GIT_INDEX_FILE", repo.IndexPath)
+	setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
 	if err := os.Remove(temp); err != nil {
 		t.Fatal(err)
 	}
 	return repo, tx, mustReadJournal(t, tx.journalPath)
 }
 
+// newSharedAbortRecoveryBaseline builds the parent-owned real-Git baseline for
+// the journal-only abort refusal cases. The fixture's Git environment overrides
+// are restored immediately after construction instead of remaining active until
+// the parent test ends, so fresh sibling fixtures and other tests keep their
+// original environment.
+func newSharedAbortRecoveryBaseline(t *testing.T) *sharedRecoveryBaseline {
+	t.Helper()
+	type savedEnv struct {
+		name  string
+		value string
+		set   bool
+	}
+	names := []string{"GIT_INDEX_FILE", "OUTFLOW_INTERNAL_PRE_COMMIT"}
+	saved := make([]savedEnv, 0, len(names))
+	for _, name := range names {
+		value, ok := os.LookupEnv(name)
+		saved = append(saved, savedEnv{name: name, value: value, set: ok})
+	}
+	defer func() {
+		for i := len(saved) - 1; i >= 0; i-- {
+			entry := saved[i]
+			var err error
+			if entry.set {
+				err = os.Setenv(entry.name, entry.value)
+			} else {
+				err = os.Unsetenv(entry.name)
+			}
+			if err != nil {
+				t.Errorf("restore %s after shared abort baseline: %v", entry.name, err)
+			}
+		}
+	}()
+	repo, tx, _ := verifiedAbortFixtureWithEnv(t, func(name, value string) {
+		if err := os.Setenv(name, value); err != nil {
+			t.Fatalf("set %s for shared abort baseline: %v", name, err)
+		}
+	})
+	return newSharedRecoveryBaselineFrom(t, tx.Root, repo, tx, repo.IndexPath, "a.txt", "b.txt")
+}
+
+func runAbortRefusalCase(t *testing.T, name, root string, repo gitx.Repository, tx *Transaction, j Journal, baseline *sharedRecoveryBaseline) {
+	t.Helper()
+	var obstruction string
+	switch name {
+	case "git_active":
+		obstruction = tx.IndexPath
+	case "git_writer_active":
+		obstruction = tx.IndexPath + ".lock"
+	case "foreign_worktree":
+		writeTestFile(t, root, "b.txt", "foreign user edit\n")
+	case "bad_handoff":
+		j.ParentPrepared = false
+	case "missing_verified":
+		j.Verified = nil
+	case "wrong_index":
+		j.Verified.IndexPath = repo.IndexPath
+	case "bad_tree":
+		j.CommitTree = "invalid"
+	case "no_paths":
+		j.Files = nil
+	case "invalid_paths":
+		j.Files = []string{"../a.txt"}
+	case "unsorted_paths":
+		j.Files = []string{"b.txt", "a.txt"}
+	case "corrupt_backup":
+		j.Original.IndexSHA256 = strings.Repeat("0", 64)
+	case "missing_blob":
+		j.Original.Worktree["a.txt"] = strings.Repeat("0", 40)
+	case "missing_permission":
+		delete(j.Original.Perms, "a.txt")
+	case "missing_verified_oid":
+		delete(j.Verified.Worktree, "a.txt")
+	case "missing_verified_permission":
+		delete(j.Verified.Perms, "a.txt")
+	case "foreign_mode":
+		j.Original.Worktree["a.txt"] = j.Verified.Worktree["a.txt"]
+		j.Original.Perms["a.txt"] = "777"
+		j.Verified.Perms["a.txt"] = "777"
+	case "path_is_directory":
+		path := filepath.Join(root, "b.txt")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	case "cannot_hash":
+		installFakeGit(t, "fail", fakeGitCommand("hash-object", "--no-filters"), nil)
+	}
+	if obstruction != "" {
+		if err := os.WriteFile(obstruction, []byte("Git owns this"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := persistJournal(tx.journalPath, j); err != nil {
+		t.Fatal(err)
+	}
+	beforeJournal, beforeIndex := fileBytes(t, tx.journalPath), fileBytes(t, repo.IndexPath)
+	beforeBackup := fileBytes(t, tx.backupPath)
+	for _, dry := range []bool{true, false} {
+		got, err := Recover(t.Context(), repo, dry)
+		requireRecovery(t, err, "")
+		if got.State != "required" || !bytes.Equal(fileBytes(t, tx.journalPath), beforeJournal) ||
+			!bytes.Equal(fileBytes(t, repo.IndexPath), beforeIndex) ||
+			!bytes.Equal(fileBytes(t, tx.backupPath), beforeBackup) ||
+			readTestFile(t, root, "a.txt") != "formatted\n" {
+			t.Fatalf("refusal changed recovery evidence, index or matched worktree: %+v", got)
+		}
+		if baseline != nil && readTestFile(t, root, "b.txt") != baseline.worktrees["b.txt"] {
+			t.Fatalf("refusal (dry=%t) changed matched worktree b.txt", dry)
+		}
+	}
+	if obstruction != "" && string(fileBytes(t, obstruction)) != "Git owns this" {
+		t.Fatal("recovery changed Git's temporary files")
+	}
+}
+
+// runSharedAbortRefusalSubtest reapplies the environment that
+// verifiedAbortFixture leaves active for the rest of a fresh subtest:
+// GIT_INDEX_FILE is the repository index and OUTFLOW_INTERNAL_PRE_COMMIT is
+// empty. t.Setenv restores any ambient values when the subtest completes.
+func runSharedAbortRefusalSubtest(t *testing.T, name string, baseline *sharedRecoveryBaseline) {
+	t.Helper()
+	t.Setenv("GIT_INDEX_FILE", baseline.repo.IndexPath)
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
+	if !baseline.matches(t, "before "+name) {
+		t.FailNow()
+	}
+	t.Cleanup(func() {
+		baseline.restoreJournal(t)
+		baseline.matches(t, "after "+name+" cleanup")
+	})
+	runAbortRefusalCase(t, name, baseline.root, baseline.repo, baseline.tx, mustReadJournal(t, baseline.tx.journalPath), baseline)
+}
+
 func TestRecoverAbortedCommitRefusesUnprovenState(t *testing.T) {
 	cases := []string{"git_active", "git_writer_active", "foreign_worktree", "bad_handoff", "missing_verified", "wrong_index", "bad_tree", "no_paths", "invalid_paths", "unsorted_paths", "corrupt_backup", "missing_blob", "missing_permission", "missing_verified_oid", "missing_verified_permission", "foreign_mode", "path_is_directory", "cannot_hash"}
+	journalOnly := map[string]bool{
+		"bad_handoff":                 true,
+		"missing_verified":            true,
+		"wrong_index":                 true,
+		"bad_tree":                    true,
+		"no_paths":                    true,
+		"invalid_paths":               true,
+		"unsorted_paths":              true,
+		"corrupt_backup":              true,
+		"missing_blob":                true,
+		"missing_permission":          true,
+		"missing_verified_oid":        true,
+		"missing_verified_permission": true,
+		"foreign_mode":                true,
+	}
+	var shared *sharedRecoveryBaseline
 	for _, name := range cases {
+		if journalOnly[name] {
+			if shared == nil {
+				shared = newSharedAbortRecoveryBaseline(t)
+			}
+			baseline := shared
+			t.Run(name, func(t *testing.T) {
+				runSharedAbortRefusalSubtest(t, name, baseline)
+			})
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			repo, tx, j := verifiedAbortFixture(t)
-			var obstruction string
-			switch name {
-			case "git_active":
-				obstruction = tx.IndexPath
-			case "git_writer_active":
-				obstruction = tx.IndexPath + ".lock"
-			case "foreign_worktree":
-				writeTestFile(t, tx.Root, "b.txt", "foreign user edit\n")
-			case "bad_handoff":
-				j.ParentPrepared = false
-			case "missing_verified":
-				j.Verified = nil
-			case "wrong_index":
-				j.Verified.IndexPath = repo.IndexPath
-			case "bad_tree":
-				j.CommitTree = "invalid"
-			case "no_paths":
-				j.Files = nil
-			case "invalid_paths":
-				j.Files = []string{"../a.txt"}
-			case "unsorted_paths":
-				j.Files = []string{"b.txt", "a.txt"}
-			case "corrupt_backup":
-				j.Original.IndexSHA256 = strings.Repeat("0", 64)
-			case "missing_blob":
-				j.Original.Worktree["a.txt"] = strings.Repeat("0", 40)
-			case "missing_permission":
-				delete(j.Original.Perms, "a.txt")
-			case "missing_verified_oid":
-				delete(j.Verified.Worktree, "a.txt")
-			case "missing_verified_permission":
-				delete(j.Verified.Perms, "a.txt")
-			case "foreign_mode":
-				j.Original.Worktree["a.txt"] = j.Verified.Worktree["a.txt"]
-				j.Original.Perms["a.txt"] = "777"
-				j.Verified.Perms["a.txt"] = "777"
-			case "path_is_directory":
-				path := filepath.Join(tx.Root, "b.txt")
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Mkdir(path, 0o700); err != nil {
-					t.Fatal(err)
-				}
-			case "cannot_hash":
-				installFakeGit(t, "fail", fakeGitCommand("hash-object", "--no-filters"), nil)
-			}
-			if obstruction != "" {
-				if err := os.WriteFile(obstruction, []byte("Git owns this"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := persistJournal(tx.journalPath, j); err != nil {
-				t.Fatal(err)
-			}
-			beforeJournal, beforeIndex := fileBytes(t, tx.journalPath), fileBytes(t, repo.IndexPath)
-			for _, dry := range []bool{true, false} {
-				got, err := Recover(t.Context(), repo, dry)
-				requireRecovery(t, err, "")
-				if got.State != "required" || !bytes.Equal(fileBytes(t, tx.journalPath), beforeJournal) ||
-					!bytes.Equal(fileBytes(t, repo.IndexPath), beforeIndex) || readTestFile(t, tx.Root, "a.txt") != "formatted\n" {
-					t.Fatalf("refusal changed recovery evidence, index or matched worktree: %+v", got)
-				}
-			}
-			if obstruction != "" && string(fileBytes(t, obstruction)) != "Git owns this" {
-				t.Fatal("recovery changed Git's temporary files")
-			}
+			runAbortRefusalCase(t, name, tx.Root, repo, tx, j, nil)
 		})
+	}
+}
+
+func TestSharedAbortRecoveryBaselineScopesAmbientEnvironment(t *testing.T) {
+	const (
+		ambientIndex     = "/disposable/ambient-index"
+		ambientPreCommit = "ambient-marker"
+	)
+	t.Setenv("GIT_INDEX_FILE", ambientIndex)
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", ambientPreCommit)
+	baseline := newSharedAbortRecoveryBaseline(t)
+	if got := os.Getenv("GIT_INDEX_FILE"); got != ambientIndex {
+		t.Fatalf("baseline construction changed ambient GIT_INDEX_FILE = %q, want %q", got, ambientIndex)
+	}
+	if got := os.Getenv("OUTFLOW_INTERNAL_PRE_COMMIT"); got != ambientPreCommit {
+		t.Fatalf("baseline construction changed ambient OUTFLOW_INTERNAL_PRE_COMMIT = %q, want %q", got, ambientPreCommit)
+	}
+	t.Run("shared", func(t *testing.T) {
+		runSharedAbortRefusalSubtest(t, "bad_handoff", baseline)
+		if got := os.Getenv("GIT_INDEX_FILE"); got != baseline.repo.IndexPath {
+			t.Fatalf("shared subtest GIT_INDEX_FILE = %q, want the fixture index %q", got, baseline.repo.IndexPath)
+		}
+		if got := os.Getenv("OUTFLOW_INTERNAL_PRE_COMMIT"); got != "" {
+			t.Fatalf("shared subtest OUTFLOW_INTERNAL_PRE_COMMIT = %q, want empty", got)
+		}
+	})
+	if got := os.Getenv("GIT_INDEX_FILE"); got != ambientIndex {
+		t.Fatalf("shared subtest did not restore ambient GIT_INDEX_FILE = %q, want %q", got, ambientIndex)
+	}
+	if got := os.Getenv("OUTFLOW_INTERNAL_PRE_COMMIT"); got != ambientPreCommit {
+		t.Fatalf("shared subtest did not restore ambient OUTFLOW_INTERNAL_PRE_COMMIT = %q, want %q", got, ambientPreCommit)
 	}
 }
 

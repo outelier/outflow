@@ -302,7 +302,14 @@ func TestRecoverRestagingBeforeIndexWriteRestoresPreviousVerifiedState(t *testin
 	}
 }
 
+func newSharedInterruptedRestageBaseline(t *testing.T) *sharedRecoveryBaseline {
+	t.Helper()
+	root, repo, tx := interruptedRestage(t)
+	return newSharedRecoveryBaselineFrom(t, root, repo, tx, repo.IndexPath, "a.txt")
+}
+
 func TestRecoverTemporaryCommitBeforeHandoffPreservesEvidence(t *testing.T) {
+	baseline := newSharedInterruptedRestageBaseline(t)
 	phases := []string{
 		PhasePrepared,
 		PhaseIsolating,
@@ -318,23 +325,29 @@ func TestRecoverTemporaryCommitBeforeHandoffPreservesEvidence(t *testing.T) {
 				name += "_dry"
 			}
 			t.Run(name, func(t *testing.T) {
-				root, repo, tx := interruptedRestage(t)
-				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) {
+				if !baseline.matches(t, "before "+name) {
+					t.FailNow()
+				}
+				t.Cleanup(func() {
+					baseline.restoreJournal(t)
+					baseline.matches(t, "after "+name+" cleanup")
+				})
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, func(j *Journal) {
 					j.Phase = phase
 					j.IndexRole = IndexTemporaryCommit
 				})
-				journalBefore := fileBytes(t, tx.journalPath)
-				backupBefore := fileBytes(t, tx.backupPath)
-				indexBefore := fileBytes(t, repo.IndexPath)
-				worktreeBefore := readTestFile(t, root, "a.txt")
-				got, err := Recover(t.Context(), repo, dryRun)
+				journalBefore := fileBytes(t, baseline.tx.journalPath)
+				backupBefore := fileBytes(t, baseline.tx.backupPath)
+				indexBefore := fileBytes(t, baseline.repo.IndexPath)
+				worktreeBefore := readTestFile(t, baseline.root, "a.txt")
+				got, err := Recover(t.Context(), baseline.repo, dryRun)
 				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
 					t.Fatalf("temporary-commit recovery (dry=%t) = %+v, %v; want recovery required", dryRun, got, err)
 				}
-				if !bytes.Equal(fileBytes(t, tx.journalPath), journalBefore) ||
-					!bytes.Equal(fileBytes(t, tx.backupPath), backupBefore) ||
-					!bytes.Equal(fileBytes(t, repo.IndexPath), indexBefore) ||
-					readTestFile(t, root, "a.txt") != worktreeBefore {
+				if !bytes.Equal(fileBytes(t, baseline.tx.journalPath), journalBefore) ||
+					!bytes.Equal(fileBytes(t, baseline.tx.backupPath), backupBefore) ||
+					!bytes.Equal(fileBytes(t, baseline.repo.IndexPath), indexBefore) ||
+					readTestFile(t, baseline.root, "a.txt") != worktreeBefore {
 					t.Fatalf("temporary-commit refusal (dry=%t) changed evidence", dryRun)
 				}
 			})
@@ -343,6 +356,7 @@ func TestRecoverTemporaryCommitBeforeHandoffPreservesEvidence(t *testing.T) {
 }
 
 func TestRecoverRejectsUnsupportedIndexRolesDryAndReal(t *testing.T) {
+	baseline := newSharedInterruptedRestageBaseline(t)
 	for _, role := range []string{"", "parent_prepared", "not-a-role"} {
 		for _, dryRun := range []bool{true, false} {
 			name := role
@@ -353,18 +367,26 @@ func TestRecoverRejectsUnsupportedIndexRolesDryAndReal(t *testing.T) {
 				name += "_dry"
 			}
 			t.Run(name, func(t *testing.T) {
-				root, repo, tx := interruptedRestage(t)
-				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.IndexRole = role })
-				journalBefore := fileBytes(t, tx.journalPath)
-				indexBefore := fileBytes(t, repo.IndexPath)
-				worktreeBefore := readTestFile(t, root, "a.txt")
-				got, err := Recover(t.Context(), repo, dryRun)
+				if !baseline.matches(t, "before "+name) {
+					t.FailNow()
+				}
+				t.Cleanup(func() {
+					baseline.restoreJournal(t)
+					baseline.matches(t, "after "+name+" cleanup")
+				})
+				mutateRecoveryGuardJournal(t, baseline.tx.journalPath, func(j *Journal) { j.IndexRole = role })
+				journalBefore := fileBytes(t, baseline.tx.journalPath)
+				backupBefore := fileBytes(t, baseline.tx.backupPath)
+				indexBefore := fileBytes(t, baseline.repo.IndexPath)
+				worktreeBefore := readTestFile(t, baseline.root, "a.txt")
+				got, err := Recover(t.Context(), baseline.repo, dryRun)
 				if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "index_role") {
 					t.Fatalf("unsupported role %q (dry=%t) = %+v, %v", role, dryRun, got, err)
 				}
-				if !bytes.Equal(fileBytes(t, tx.journalPath), journalBefore) ||
-					!bytes.Equal(fileBytes(t, repo.IndexPath), indexBefore) ||
-					readTestFile(t, root, "a.txt") != worktreeBefore {
+				if !bytes.Equal(fileBytes(t, baseline.tx.journalPath), journalBefore) ||
+					!bytes.Equal(fileBytes(t, baseline.tx.backupPath), backupBefore) ||
+					!bytes.Equal(fileBytes(t, baseline.repo.IndexPath), indexBefore) ||
+					readTestFile(t, baseline.root, "a.txt") != worktreeBefore {
 					t.Fatalf("unsupported role refusal (dry=%t) changed evidence", dryRun)
 				}
 			})
