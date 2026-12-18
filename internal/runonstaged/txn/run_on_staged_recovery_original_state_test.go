@@ -4,7 +4,10 @@ package txn
 // restored and verified the original index and worktree but before it published
 // the terminal committed journal. Every fixture is a disposable real-Git
 // repository under t.TempDir; durable state is produced by the production
-// recovery steps themselves.
+// recovery steps themselves. Refusal cases that only mutate the transaction
+// journal share one baseline fixture per index role and restore its exact
+// journal bytes between sequential subtests; all other cases keep fresh
+// independent fixtures.
 
 import (
 	"bytes"
@@ -100,6 +103,130 @@ func interruptedOriginalRecoveryFixture(t *testing.T, alternate bool, id string)
 	return root, repo, tx, indexPath, defaultBefore
 }
 
+// sharedRecoveryBaseline is one real-Git interrupted recovery fixture shared by
+// the journal-only refusal cases for a single index role. The parent test owns
+// it, so its transaction directory and cleanups live until every subtest using
+// it has finished; those subtests run sequentially because they mutate the same
+// journal.
+type sharedRecoveryBaseline struct {
+	root         string
+	repo         gitx.Repository
+	tx           *Transaction
+	indexPath    string
+	defaultIndex []byte
+	journal      []byte
+	backup       []byte
+	index        []byte
+	worktree     string
+}
+
+func newSharedRecoveryBaseline(t *testing.T, alternate bool, id string) *sharedRecoveryBaseline {
+	t.Helper()
+	root, repo, tx, indexPath, _ := interruptedOriginalRecoveryFixture(t, alternate, id)
+	baseline := &sharedRecoveryBaseline{
+		root:         root,
+		repo:         repo,
+		tx:           tx,
+		indexPath:    indexPath,
+		defaultIndex: fileBytes(t, repo.IndexPath),
+		journal:      fileBytes(t, tx.journalPath),
+		backup:       fileBytes(t, tx.backupPath),
+		index:        fileBytes(t, indexPath),
+		worktree:     readTestFile(t, root, "a.txt"),
+	}
+	if !baseline.matches(t, "baseline creation") {
+		t.Fatal("shared recovery baseline is not internally consistent")
+	}
+	return baseline
+}
+
+// matches verifies the exact durable journal, index backup, effective index,
+// default repository index, and matched worktree bytes against the baseline.
+func (b *sharedRecoveryBaseline) matches(t *testing.T, when string) bool {
+	t.Helper()
+	ok := true
+	for _, check := range []struct {
+		name string
+		path string
+		want []byte
+	}{
+		{"durable journal", b.tx.journalPath, b.journal},
+		{"index backup", b.tx.backupPath, b.backup},
+		{"effective index", b.indexPath, b.index},
+		{"default index", b.repo.IndexPath, b.defaultIndex},
+	} {
+		got, err := os.ReadFile(check.path)
+		if err != nil {
+			t.Errorf("%s: read shared baseline %s: %v", when, check.name, err)
+			ok = false
+			continue
+		}
+		if !bytes.Equal(got, check.want) {
+			t.Errorf("%s: shared baseline %s changed", when, check.name)
+			ok = false
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(b.root, "a.txt"))
+	if err != nil {
+		t.Errorf("%s: read shared baseline worktree a.txt: %v", when, err)
+		return false
+	}
+	if string(got) != b.worktree {
+		t.Errorf("%s: shared baseline worktree a.txt = %q, want %q", when, got, b.worktree)
+		ok = false
+	}
+	return ok
+}
+
+// restoreJournal writes the exact baseline journal bytes and validates the
+// restoration. It is registered as subtest cleanup so a failed case cannot leak
+// its journal mutation into the next shared case.
+func (b *sharedRecoveryBaseline) restoreJournal(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(b.tx.journalPath, b.journal, 0o600); err != nil {
+		t.Errorf("restore shared baseline journal: %v", err)
+		return
+	}
+	got, err := os.ReadFile(b.tx.journalPath)
+	if err != nil {
+		t.Errorf("validate restored shared baseline journal: %v", err)
+		return
+	}
+	if !bytes.Equal(got, b.journal) {
+		t.Errorf("restored shared baseline journal = %d bytes, want exact %d-byte baseline", len(got), len(b.journal))
+	}
+}
+
+func assertUnprovenOriginalStateRefusal(t *testing.T, want, root string, repo gitx.Repository, tx *Transaction, indexPath string) {
+	t.Helper()
+	journalBefore := fileBytes(t, tx.journalPath)
+	indexBefore := fileBytes(t, indexPath)
+	worktreeBefore := readTestFile(t, root, "a.txt")
+	backupBytes, backupErr := os.ReadFile(tx.backupPath)
+	backupMissing := errors.Is(backupErr, os.ErrNotExist)
+	if backupErr != nil && !backupMissing {
+		t.Fatalf("read backup before refusal: %v", backupErr)
+	}
+	for _, dryRun := range []bool{true, false} {
+		got, err := Recover(t.Context(), repo, dryRun)
+		if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), want) {
+			t.Fatalf("recovery (dry=%t) = %+v, %v; want recovery required containing %q", dryRun, got, err, want)
+		}
+		if !bytes.Equal(fileBytes(t, tx.journalPath), journalBefore) ||
+			!bytes.Equal(fileBytes(t, indexPath), indexBefore) ||
+			readTestFile(t, root, "a.txt") != worktreeBefore {
+			t.Fatalf("recovery (dry=%t) changed the journal, index, or worktree", dryRun)
+		}
+		if backupMissing {
+			if _, err := os.Lstat(tx.backupPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("recovery (dry=%t) recreated the missing backup: %v", dryRun, err)
+			}
+		} else if !bytes.Equal(fileBytes(t, tx.backupPath), backupBytes) {
+			t.Fatalf("recovery (dry=%t) changed the index backup", dryRun)
+		}
+	}
+}
+
 func TestRecoverResumesOriginalStateAfterInterruptedWorktreeRestore(t *testing.T) {
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
@@ -174,9 +301,10 @@ func TestRecoverResumesOriginalStateAfterInterruptedWorktreeRestore(t *testing.T
 func TestRecoverRefusesUnprovenOriginalStateEvidence(t *testing.T) {
 	parallelLeaseTest(t)
 	cases := []struct {
-		name   string
-		mutate func(t *testing.T, root string, repo gitx.Repository, tx *Transaction, indexPath string)
-		want   string
+		name        string
+		mutate      func(t *testing.T, root string, repo gitx.Repository, tx *Transaction, indexPath string)
+		want        string
+		journalOnly bool
 	}{
 		{
 			name: "worktree_changed",
@@ -256,28 +384,32 @@ func TestRecoverRefusesUnprovenOriginalStateEvidence(t *testing.T) {
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { delete(j.Verified.Perms, "a.txt") })
 			},
-			want: `no recorded permission for "a.txt"`,
+			want:        `no recorded permission for "a.txt"`,
+			journalOnly: true,
 		},
 		{
 			name: "nil_verified_permissions",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Perms = nil })
 			},
-			want: `no recorded permission for "a.txt"`,
+			want:        `no recorded permission for "a.txt"`,
+			journalOnly: true,
 		},
 		{
 			name: "malformed_verified_permission",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Perms["a.txt"] = "not-octal" })
 			},
-			want: "invalid recorded permission",
+			want:        "invalid recorded permission",
+			journalOnly: true,
 		},
 		{
 			name: "empty_verified_permission",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Perms["a.txt"] = "" })
 			},
-			want: `no recorded permission for "a.txt"`,
+			want:        `no recorded permission for "a.txt"`,
+			journalOnly: true,
 		},
 		{
 			name: "deleted_verified_mode",
@@ -288,7 +420,8 @@ func TestRecoverRefusesUnprovenOriginalStateEvidence(t *testing.T) {
 					j.Verified.Perms["a.txt"] = ""
 				})
 			},
-			want: `mode for "a.txt" is inconsistent with a deleted path`,
+			want:        `mode for "a.txt" is inconsistent with a deleted path`,
+			journalOnly: true,
 		},
 		{
 			name: "deleted_verified_permission",
@@ -299,84 +432,96 @@ func TestRecoverRefusesUnprovenOriginalStateEvidence(t *testing.T) {
 					j.Verified.Perms["a.txt"] = "644"
 				})
 			},
-			want: `permission for "a.txt" is inconsistent with a deleted path`,
+			want:        `permission for "a.txt" is inconsistent with a deleted path`,
+			journalOnly: true,
 		},
 		{
 			name: "missing_verified_worktree_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { delete(j.Verified.Worktree, "a.txt") })
 			},
-			want: `missing the worktree entry for "a.txt"`,
+			want:        `missing the worktree entry for "a.txt"`,
+			journalOnly: true,
 		},
 		{
 			name: "invalid_verified_worktree_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Worktree["a.txt"] = "not-an-object-id" })
 			},
-			want: `worktree entry for "a.txt" is invalid`,
+			want:        `worktree entry for "a.txt" is invalid`,
+			journalOnly: true,
 		},
 		{
 			name: "missing_verified_mode_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { delete(j.Verified.Modes, "a.txt") })
 			},
-			want: `missing the mode entry for "a.txt"`,
+			want:        `missing the mode entry for "a.txt"`,
+			journalOnly: true,
 		},
 		{
 			name: "invalid_verified_mode",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Modes["a.txt"] = "120000" })
 			},
-			want: `mode for "a.txt" is invalid`,
+			want:        `mode for "a.txt" is invalid`,
+			journalOnly: true,
 		},
 		{
 			name: "missing_verified_index_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { delete(j.Verified.OIDs, "a.txt") })
 			},
-			want: `last verified index entry for "a.txt" is not proven`,
+			want:        `last verified index entry for "a.txt" is not proven`,
+			journalOnly: true,
 		},
 		{
 			name: "invalid_verified_index_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.OIDs["a.txt"] = "not-an-object-id" })
 			},
-			want: `last verified index entry for "a.txt" is not proven`,
+			want:        `last verified index entry for "a.txt" is not proven`,
+			journalOnly: true,
 		},
 		{
 			name: "empty_verified_index_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.OIDs["a.txt"] = "" })
 			},
-			want: `last verified index entry for "a.txt" is not proven`,
+			want:        `last verified index entry for "a.txt" is not proven`,
+			journalOnly: true,
 		},
 		{
 			name: "extra_verified_worktree_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Worktree["extra.txt"] = "" })
 			},
-			want: "contains worktree evidence outside the matched paths",
+			want:        "contains worktree evidence outside the matched paths",
+			journalOnly: true,
 		},
 		{
 			name: "extra_verified_mode_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Modes["extra.txt"] = "" })
 			},
-			want: "contains mode evidence outside the matched paths",
+			want:        "contains mode evidence outside the matched paths",
+			journalOnly: true,
 		},
 		{
 			name: "extra_verified_permission_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.Perms["extra.txt"] = "644" })
 			},
-			want: "contains permission evidence outside the matched paths",
+			want:        "contains permission evidence outside the matched paths",
+			journalOnly: true,
 		},
 		{
 			name: "extra_verified_index_entry",
 			mutate: func(t *testing.T, _ string, _ gitx.Repository, tx *Transaction, _ string) {
 				mutateRecoveryGuardJournal(t, tx.journalPath, func(j *Journal) { j.Verified.OIDs["extra.txt"] = "" })
 			},
-			want: "contains index evidence outside the matched paths",
+			want:        "contains index evidence outside the matched paths",
+			journalOnly: true,
 		},
 	}
 	for _, alternate := range []bool{false, true} {
@@ -384,37 +529,32 @@ func TestRecoverRefusesUnprovenOriginalStateEvidence(t *testing.T) {
 		if alternate {
 			role = IndexAlternateStandalone
 		}
+		var shared *sharedRecoveryBaseline
 		for _, tc := range cases {
+			if tc.journalOnly {
+				if shared == nil {
+					shared = newSharedRecoveryBaseline(t, alternate, "unproven-original-"+role+"-shared-baseline")
+				}
+				baseline := shared
+				caseName := role + "/" + tc.name
+				t.Run(caseName, func(t *testing.T) {
+					if !baseline.matches(t, "before "+caseName) {
+						t.FailNow()
+					}
+					t.Cleanup(func() {
+						baseline.restoreJournal(t)
+						baseline.matches(t, "after "+caseName+" cleanup")
+					})
+					tc.mutate(t, baseline.root, baseline.repo, baseline.tx, baseline.indexPath)
+					assertUnprovenOriginalStateRefusal(t, tc.want, baseline.root, baseline.repo, baseline.tx, baseline.indexPath)
+				})
+				continue
+			}
 			t.Run(role+"/"+tc.name, func(t *testing.T) {
 				parallelLeaseTest(t)
 				root, repo, tx, indexPath, _ := interruptedOriginalRecoveryFixture(t, alternate, "unproven-original-"+role+"-"+tc.name)
 				tc.mutate(t, root, repo, tx, indexPath)
-				journalBefore := fileBytes(t, tx.journalPath)
-				indexBefore := fileBytes(t, indexPath)
-				worktreeBefore := readTestFile(t, root, "a.txt")
-				backupBytes, backupErr := os.ReadFile(tx.backupPath)
-				backupMissing := errors.Is(backupErr, os.ErrNotExist)
-				if backupErr != nil && !backupMissing {
-					t.Fatalf("read backup before refusal: %v", backupErr)
-				}
-				for _, dryRun := range []bool{true, false} {
-					got, err := Recover(t.Context(), repo, dryRun)
-					if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), tc.want) {
-						t.Fatalf("recovery (dry=%t) = %+v, %v; want recovery required containing %q", dryRun, got, err, tc.want)
-					}
-					if !bytes.Equal(fileBytes(t, tx.journalPath), journalBefore) ||
-						!bytes.Equal(fileBytes(t, indexPath), indexBefore) ||
-						readTestFile(t, root, "a.txt") != worktreeBefore {
-						t.Fatalf("recovery (dry=%t) changed the journal, index, or worktree", dryRun)
-					}
-					if backupMissing {
-						if _, err := os.Lstat(tx.backupPath); !errors.Is(err, os.ErrNotExist) {
-							t.Fatalf("recovery (dry=%t) recreated the missing backup: %v", dryRun, err)
-						}
-					} else if !bytes.Equal(fileBytes(t, tx.backupPath), backupBytes) {
-						t.Fatalf("recovery (dry=%t) changed the index backup", dryRun)
-					}
-				}
+				assertUnprovenOriginalStateRefusal(t, tc.want, root, repo, tx, indexPath)
 			})
 		}
 	}
