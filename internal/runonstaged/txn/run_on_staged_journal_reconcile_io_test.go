@@ -825,6 +825,7 @@ func TestRestoreBlobWithReportsPublicationStepFailures(t *testing.T) {
 }
 
 func TestTransactionJournalSchema(t *testing.T) {
+	parallelLeaseTest(t)
 	ctx := context.Background()
 
 	t.Run("new_journal_omits_patches", func(t *testing.T) {

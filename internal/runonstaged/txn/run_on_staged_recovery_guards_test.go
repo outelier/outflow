@@ -154,6 +154,7 @@ func TestRecoverRefusesUnusableRestagingEvidence(t *testing.T) {
 }
 
 func TestRecoverRefusesPostCommitWithoutProvenIndexBackup(t *testing.T) {
+	parallelLeaseTest(t)
 	f := newPostCommitFixture(t)
 	preparePostCommitGuardJournal(t, f, func(j *Journal) { j.Original.IndexSHA256 = strings.Repeat("0", 64) })
 	index, journal := fileBytes(t, f.Destination), fileBytes(t, f.JournalPath)
@@ -204,6 +205,7 @@ func TestRecoverRejectsUnknownPhase(t *testing.T) {
 }
 
 func TestRecoverRejectsMissingJournalWithTransactionDirectory(t *testing.T) {
+	parallelLeaseTest(t)
 	_, repo := testRepo(t)
 	txnRoot, err := gitPath(t.Context(), repo, ".outflow/run-on-staged/txn")
 	if err != nil {
@@ -695,6 +697,7 @@ func TestRecoverRefusesForeignWorktreeAndProtectedState(t *testing.T) {
 }
 
 func TestRecoverPostCommitExportGuards(t *testing.T) {
+	parallelLeaseTest(t)
 	cases := []struct {
 		name     string
 		write    func(t *testing.T, f postCommitFixture) string
@@ -761,6 +764,7 @@ func TestRecoverPostCommitExportGuards(t *testing.T) {
 }
 
 func TestRecoverPostCommitAdmissionGuards(t *testing.T) {
+	parallelLeaseTest(t)
 	cases := []struct {
 		name   string
 		mutate func(*Journal)
@@ -787,6 +791,7 @@ func TestRecoverPostCommitAdmissionGuards(t *testing.T) {
 }
 
 func TestRecoverPostCommitHeadGuards(t *testing.T) {
+	parallelLeaseTest(t)
 	t.Run("head_reset_to_parent", func(t *testing.T) {
 		f := newPostCommitFixture(t)
 		preparePostCommitGuardJournal(t, f, func(j *Journal) {
@@ -822,6 +827,7 @@ func TestRecoverPostCommitHeadGuards(t *testing.T) {
 }
 
 func TestRecoverPostCommitDryRun(t *testing.T) {
+	parallelLeaseTest(t)
 	t.Run("valid_writes_nothing", func(t *testing.T) {
 		f := newPostCommitFixture(t)
 		preparePostCommitGuardJournal(t, f, func(*Journal) {})
@@ -861,6 +867,7 @@ func TestRecoverPostCommitDryRun(t *testing.T) {
 // TestRecoverPostCommitComparisonPreparation covers the proof checks that gate
 // the post-commit comparator before any destination byte changes.
 func TestRecoverPostCommitComparisonPreparation(t *testing.T) {
+	parallelLeaseTest(t)
 	cases := []struct {
 		name     string
 		mutate   func(*Journal, postCommitFixture)

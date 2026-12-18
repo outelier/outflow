@@ -72,6 +72,7 @@ func requireRecoveryPreviewUnchanged(t *testing.T, tx *Transaction, indexPath st
 }
 
 func TestRecoverDryRunDoesNotCreateMissingPrivateObjectDirectory(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {

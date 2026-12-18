@@ -144,6 +144,7 @@ func phaseBlockJournal(t *testing.T, tx *Transaction) func() {
 }
 
 func TestPhaseClosedTransactionRejectsEveryOperation(t *testing.T) {
+	parallelLeaseTest(t)
 	root, repo, tx := phasePrepared(t, "phase-closed")
 	journalBefore := phaseJournalBytes(t, repo)
 	indexBefore := fileSHA(t, repo.IndexPath)

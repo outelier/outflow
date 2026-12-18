@@ -784,6 +784,7 @@ func TestParseIndexEntriesPreservesRawPaths(t *testing.T) {
 }
 
 func TestBeginRefusesInterruptedJournalWithoutDeletingIt(t *testing.T) {
+	parallelLeaseTest(t)
 	root, repo := testRepo(t)
 	writeTestFile(t, root, "a.txt", "a\n")
 	stage(t, repo, "a.txt")
@@ -828,9 +829,11 @@ func TestBeginRefusesOrphanTransactionDirectory(t *testing.T) {
 	}
 }
 
-// This test closes and reopens the lease, so it stays sequential: concurrent
-// test forks can transiently retain the closed lease descriptor.
+// This test closes and reopens the lease. parallelLeaseTest keeps it on the
+// parallel path only on Windows; on Unix concurrent test forks can transiently
+// retain the closed lease descriptor.
 func TestCloseReleasesLeaseWithoutCleanup(t *testing.T) {
+	parallelLeaseTest(t)
 	root, repo := testRepo(t)
 	writeTestFile(t, root, "a.txt", "a\n")
 	stage(t, repo, "a.txt")

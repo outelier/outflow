@@ -263,6 +263,7 @@ func assertUnprovenOriginalStateRefusal(t *testing.T, want, root string, repo gi
 }
 
 func TestRecoverResumesOriginalStateAfterInterruptedWorktreeRestore(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {
@@ -274,6 +275,7 @@ func TestRecoverResumesOriginalStateAfterInterruptedWorktreeRestore(t *testing.T
 				mode = "dry"
 			}
 			t.Run(role+"/"+mode, func(t *testing.T) {
+				parallelLeaseTest(t)
 				id := "interrupted-original-" + role + "-" + mode
 				root, repo, tx, indexPath, defaultBefore := interruptedOriginalRecoveryFixture(t, alternate, id)
 				durable := mustReadJournal(t, tx.journalPath)
@@ -634,6 +636,7 @@ func TestRecoverRefusesOriginalStateProofReadFailure(t *testing.T) {
 }
 
 func TestRecoverResumesOriginalStateWithDeletedVerifiedWorktree(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {
@@ -662,6 +665,7 @@ func TestRecoverResumesOriginalStateWithDeletedVerifiedWorktree(t *testing.T) {
 }
 
 func TestRecoverRefusesOriginalWorktreeWhenEffectiveIndexIsNotOriginal(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {

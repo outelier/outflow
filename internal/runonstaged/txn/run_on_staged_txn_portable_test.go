@@ -158,6 +158,7 @@ func TestPreparePortableFailures(t *testing.T) {
 // TestPrepareCleanupFailureWrapsRefusal proves a failed preparation that also
 // cannot clean up reports both causes while retaining the durable journal.
 func TestPrepareCleanupFailureWrapsRefusal(t *testing.T) {
+	parallelLeaseTest(t)
 	ctx := context.Background()
 	root, repo := testRepo(t)
 	writeTestFile(t, root, "a.txt", "original\n")
@@ -215,6 +216,7 @@ func TestObserveTasksPortableFailures(t *testing.T) {
 // TestRestageIndexModeVerification proves Restage rejects an index mode that no
 // longer matches the verified worktree mode when the platform respects modes.
 func TestRestageIndexModeVerification(t *testing.T) {
+	parallelLeaseTest(t)
 	ctx := context.Background()
 	_, repo, tx := phasePrepared(t, "restage-index-mode")
 	if err := tx.StartTasks(ctx); err != nil {
@@ -321,6 +323,7 @@ func TestCleanupPortableFailures(t *testing.T) {
 
 // TestCommitCleanupFailure covers the Commit cleanup refusal.
 func TestCommitCleanupFailure(t *testing.T) {
+	parallelLeaseTest(t)
 	ctx := context.Background()
 	_, _, tx := phaseVerified(t, "commit-cleanup-portable")
 	tx.Dir = filepath.Join(t.TempDir(), "nul\x00dir")
@@ -344,6 +347,7 @@ func TestRollbackCleanupFailure(t *testing.T) {
 // permissions no longer equal the exact original record. A recorded setuid bit
 // that the host cannot carry is a deterministic, portable mismatch.
 func TestRollbackPermMismatch(t *testing.T) {
+	parallelLeaseTest(t)
 	ctx := context.Background()
 	_, _, tx := phasePrepared(t, "rollback-perm-mismatch")
 	if err := tx.StartTasks(ctx); err != nil {
@@ -356,6 +360,7 @@ func TestRollbackPermMismatch(t *testing.T) {
 // TestRefuseEmptyStagedResultWithModesOn covers the mode-respected branch of the
 // empty-result proof: the same refusal applies when the platform tracks modes.
 func TestRefuseEmptyStagedResultWithModesOn(t *testing.T) {
+	parallelLeaseTest(t)
 	_, _, tx, _ := emptyResultFixture(t, "empty-result-modes-on")
 	tx.modesOn = true
 	if err := tx.Restage(context.Background(), phaseMatched); !errors.Is(err, ErrEmptyStagedResult) {

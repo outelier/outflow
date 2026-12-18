@@ -13,6 +13,7 @@ import (
 )
 
 func TestRecoverNoopWithoutJournal(t *testing.T) {
+	parallelLeaseTest(t)
 	_, repo := testRepo(t)
 	for _, dry := range []bool{false, true} {
 		result, err := Recover(t.Context(), repo, dry)
@@ -195,6 +196,7 @@ func committedJournalForRole(t *testing.T, role string) (gitx.Repository, *Trans
 }
 
 func TestRecoverCommittedJournalIndexRole(t *testing.T) {
+	parallelLeaseTest(t)
 	t.Run("invalid_role_preserves_evidence_real_and_dry", func(t *testing.T) {
 		repo, tx := committedJournalForRole(t, "unsupported-role")
 		journalBefore := fileBytes(t, tx.journalPath)
@@ -254,6 +256,7 @@ func TestRecoverCommittedJournalIndexRole(t *testing.T) {
 }
 
 func TestRecoverUsesRecordedPostCommitExport(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		name := "real"
 		if alternate {
@@ -294,6 +297,7 @@ func TestRecoverUsesRecordedPostCommitExport(t *testing.T) {
 }
 
 func TestRecoverRefusesMissingPostCommitExportWithGuidance(t *testing.T) {
+	parallelLeaseTest(t)
 	f := newPostCommitFixture(t)
 	before := fileBytes(t, f.Destination)
 	journal := fileBytes(t, f.JournalPath)

@@ -98,13 +98,16 @@ func indexContentAtPath(t *testing.T, repo gitx.Repository, indexPath, path stri
 }
 
 func TestRecoverInterruptedRestageVerifiedAndIntendedProofs(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {
 			role = IndexAlternateStandalone
 		}
 		t.Run(role, func(t *testing.T) {
+			parallelLeaseTest(t)
 			t.Run("verified_checkpoint_restores", func(t *testing.T) {
+				parallelLeaseTest(t)
 				root, repo, tx, indexPath, defaultBefore := interruptedRestageIndexFixture(t, alternate, "interrupted-verified")
 				lock := filepath.Join(filepath.Dir(tx.journalPath), ".lock")
 				if err := os.Remove(lock); err != nil {
@@ -145,6 +148,7 @@ func TestRecoverInterruptedRestageVerifiedAndIntendedProofs(t *testing.T) {
 			})
 
 			t.Run("intended_without_verified_evidence_refuses", func(t *testing.T) {
+				parallelLeaseTest(t)
 				root, repo, tx, indexPath, _ := interruptedRestageIndexFixture(t, alternate, "interrupted-intended")
 				journal := mustReadJournal(t, tx.journalPath)
 				if journal.Intended == nil || journal.Verified == nil {
@@ -309,6 +313,7 @@ func newSharedInterruptedRestageBaseline(t *testing.T) *sharedRecoveryBaseline {
 }
 
 func TestRecoverTemporaryCommitBeforeHandoffPreservesEvidence(t *testing.T) {
+	parallelLeaseTest(t)
 	baseline := newSharedInterruptedRestageBaseline(t)
 	phases := []string{
 		PhasePrepared,
@@ -356,6 +361,7 @@ func TestRecoverTemporaryCommitBeforeHandoffPreservesEvidence(t *testing.T) {
 }
 
 func TestRecoverRejectsUnsupportedIndexRolesDryAndReal(t *testing.T) {
+	parallelLeaseTest(t)
 	baseline := newSharedInterruptedRestageBaseline(t)
 	for _, role := range []string{"", "parent_prepared", "not-a-role"} {
 		for _, dryRun := range []bool{true, false} {
@@ -395,6 +401,7 @@ func TestRecoverRejectsUnsupportedIndexRolesDryAndReal(t *testing.T) {
 }
 
 func TestRecoverAwaitingPostCommitIncompleteProofs(t *testing.T) {
+	parallelLeaseTest(t)
 	cases := []struct {
 		name     string
 		mutate   func(*Journal, postCommitFixture)
