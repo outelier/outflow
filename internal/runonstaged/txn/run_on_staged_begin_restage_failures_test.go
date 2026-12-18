@@ -113,46 +113,111 @@ func restageFixture(t *testing.T, id string) (gitx.Repository, *Transaction) {
 	return repo, tx
 }
 
+type restageFailureCase struct {
+	name           string
+	mode           string
+	matcher        fakeGitMatcher
+	count          string
+	oid            string
+	phase          string
+	wantErr        string
+	recovery       bool
+	indexBytes     bool // true when the failed step had already staged bytes
+	sharedReadOnly bool // refuses before the PhaseRestaging journal write and Git add
+}
+
+// runRestageFailureCase drives one refusal case against a prepared repository
+// and transaction. The caller owns fixture construction and cleanup.
+func runRestageFailureCase(t *testing.T, tc restageFailureCase, repo gitx.Repository, tx *Transaction) {
+	t.Helper()
+	indexBefore := indexSnapshot(t, tx)
+	journalBefore := mustReadJournal(t, journalPath(t, repo))
+	backupBefore := fileSHA(t, tx.backupPath)
+	if backupBefore != journalBefore.Original.IndexSHA256 {
+		t.Fatalf("backup digest = %s, want original %s", backupBefore, journalBefore.Original.IndexSHA256)
+	}
+	journalBytesBefore := phaseJournalBytes(t, repo)
+
+	env := map[string]string{fakeGitCountEnv: tc.count}
+	if tc.mode == "fail-at" || tc.mode == "bogus-at" {
+		env[fakeGitCounterEnv] = filepath.Join(t.TempDir(), "count")
+	}
+	if tc.oid != "" {
+		env[fakeGitOIDEnv] = tc.oid
+	}
+	installFakeGit(t, tc.mode, tc.matcher, env)
+
+	err := tx.Restage(context.Background(), phaseMatched)
+	if err == nil {
+		t.Fatalf("Restage succeeded, want %q", tc.wantErr)
+	}
+	if tc.recovery && !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("error = %v, want ErrRecoveryRequired", err)
+	}
+	if !tc.recovery && errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("error = %v, want the underlying Git failure", err)
+	}
+	if !strings.Contains(err.Error(), tc.wantErr) {
+		t.Fatalf("error = %q, want %q", err, tc.wantErr)
+	}
+	phaseRequireEvidence(t, tx, repo, tc.phase)
+
+	journalAfter := mustReadJournal(t, journalPath(t, repo))
+	backupAfter := fileSHA(t, tx.backupPath)
+	if backupAfter != journalAfter.Original.IndexSHA256 {
+		t.Fatalf("backup digest = %s, want original %s", backupAfter, journalAfter.Original.IndexSHA256)
+	}
+	if backupAfter != backupBefore {
+		t.Fatalf("backup bytes changed: %s -> %s", backupBefore, backupAfter)
+	}
+	if tc.phase == PhaseRunning && string(phaseJournalBytes(t, repo)) != string(journalBytesBefore) {
+		t.Fatal("journal bytes changed while the transaction stayed in PhaseRunning")
+	}
+	indexAfter := indexSnapshot(t, tx)
+	if tc.indexBytes && indexAfter == indexBefore {
+		t.Fatal("effective index did not record the successful add before the later failure")
+	}
+	if !tc.indexBytes && indexAfter != indexBefore {
+		t.Fatalf("effective index changed before the successful add: %s -> %s", indexBefore, indexAfter)
+	}
+}
+
 // TestRestageRejectsPostJournalGitFailures covers the worktree snapshots, the
 // Git add, unrelated-index read, restaged-entry read, missing restaged entry,
 // and protected metadata checks. Every case asserts the exact refusal text, the
 // durable journal phase, the retained backup bytes, and the effective-index
-// bytes.
+// bytes. Cases that refuse before the PhaseRestaging journal write and index
+// add are provably read-only, so they share one prepared repository; every case
+// that writes the journal, stages bytes, or changes the effective index keeps
+// its own fixture.
 func TestRestageRejectsPostJournalGitFailures(t *testing.T) {
-	cases := []struct {
-		name       string
-		mode       string
-		matcher    fakeGitMatcher
-		count      string
-		oid        string
-		phase      string
-		wantErr    string
-		recovery   bool
-		indexBytes bool // true when the failed step had already staged bytes
-	}{
+	cases := []restageFailureCase{
 		{
-			name:    "restage_snapshot_fails",
-			mode:    "fail-at",
-			matcher: fakeGitCommand("hash-object"),
-			count:   "2",
-			phase:   PhaseRunning,
-			wantErr: "hash worktree path",
+			name:           "restage_snapshot_fails",
+			mode:           "fail-at",
+			matcher:        fakeGitCommand("hash-object"),
+			count:          "2",
+			phase:          PhaseRunning,
+			wantErr:        "hash worktree path",
+			sharedReadOnly: true,
 		},
 		{
-			name:    "second_worktree_check_fails",
-			mode:    "fail-at",
-			matcher: fakeGitCommand("hash-object"),
-			count:   "3",
-			phase:   PhaseRunning,
-			wantErr: "hash worktree path",
+			name:           "second_worktree_check_fails",
+			mode:           "fail-at",
+			matcher:        fakeGitCommand("hash-object"),
+			count:          "3",
+			phase:          PhaseRunning,
+			wantErr:        "hash worktree path",
+			sharedReadOnly: true,
 		},
 		{
-			name:    "expected_staged_oid_fails",
-			mode:    "fail-at",
-			matcher: fakeGitCommand("hash-object"),
-			count:   "4",
-			phase:   PhaseRunning,
-			wantErr: "injected git failure",
+			name:           "expected_staged_oid_fails",
+			mode:           "fail-at",
+			matcher:        fakeGitCommand("hash-object"),
+			count:          "4",
+			phase:          PhaseRunning,
+			wantErr:        "injected git failure",
+			sharedReadOnly: true,
 		},
 		{
 			name:     "add_fails_after_restaging_journal",
@@ -204,69 +269,38 @@ func TestRestageRejectsPostJournalGitFailures(t *testing.T) {
 			indexBytes: true,
 		},
 		{
-			name:     "branch_changed_after_candidates",
-			mode:     "bogus-at",
-			matcher:  fakeGitCommand("symbolic-ref"),
-			count:    "2",
-			oid:      "refs/heads/intruder",
-			phase:    PhaseRunning,
-			wantErr:  "branch changed",
-			recovery: true,
+			name:           "branch_changed_after_candidates",
+			mode:           "bogus-at",
+			matcher:        fakeGitCommand("symbolic-ref"),
+			count:          "2",
+			oid:            "refs/heads/intruder",
+			phase:          PhaseRunning,
+			wantErr:        "branch changed",
+			recovery:       true,
+			sharedReadOnly: true,
 		},
 	}
+	var shared *sharedRecoveryBaseline
 	for _, tc := range cases {
+		if tc.sharedReadOnly {
+			if tc.indexBytes {
+				t.Fatalf("%s: shared read-only case must not stage index bytes", tc.name)
+			}
+			if shared == nil {
+				repo, tx := restageFixture(t, "restage-failure-readonly-shared")
+				shared = newSharedRecoveryBaselineFrom(t, tx.Root, repo, tx, tx.IndexPath, "a.txt")
+			}
+			baseline := shared
+			t.Run(tc.name, func(t *testing.T) {
+				withSharedReadOnlyBaseline(t, tc.name, baseline, func() {
+					runRestageFailureCase(t, tc, baseline.repo, baseline.tx)
+				})
+			})
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			repo, tx := restageFixture(t, "restage-failure-"+tc.name)
-			indexBefore := indexSnapshot(t, tx)
-			journalBefore := mustReadJournal(t, journalPath(t, repo))
-			backupBefore := fileSHA(t, tx.backupPath)
-			if backupBefore != journalBefore.Original.IndexSHA256 {
-				t.Fatalf("backup digest = %s, want original %s", backupBefore, journalBefore.Original.IndexSHA256)
-			}
-			journalBytesBefore := phaseJournalBytes(t, repo)
-
-			env := map[string]string{fakeGitCountEnv: tc.count}
-			if tc.mode == "fail-at" || tc.mode == "bogus-at" {
-				env[fakeGitCounterEnv] = filepath.Join(t.TempDir(), "count")
-			}
-			if tc.oid != "" {
-				env[fakeGitOIDEnv] = tc.oid
-			}
-			installFakeGit(t, tc.mode, tc.matcher, env)
-
-			err := tx.Restage(context.Background(), phaseMatched)
-			if err == nil {
-				t.Fatalf("Restage succeeded, want %q", tc.wantErr)
-			}
-			if tc.recovery && !errors.Is(err, ErrRecoveryRequired) {
-				t.Fatalf("error = %v, want ErrRecoveryRequired", err)
-			}
-			if !tc.recovery && errors.Is(err, ErrRecoveryRequired) {
-				t.Fatalf("error = %v, want the underlying Git failure", err)
-			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("error = %q, want %q", err, tc.wantErr)
-			}
-			phaseRequireEvidence(t, tx, repo, tc.phase)
-
-			journalAfter := mustReadJournal(t, journalPath(t, repo))
-			backupAfter := fileSHA(t, tx.backupPath)
-			if backupAfter != journalAfter.Original.IndexSHA256 {
-				t.Fatalf("backup digest = %s, want original %s", backupAfter, journalAfter.Original.IndexSHA256)
-			}
-			if backupAfter != backupBefore {
-				t.Fatalf("backup bytes changed: %s -> %s", backupBefore, backupAfter)
-			}
-			if tc.phase == PhaseRunning && string(phaseJournalBytes(t, repo)) != string(journalBytesBefore) {
-				t.Fatal("journal bytes changed while the transaction stayed in PhaseRunning")
-			}
-			indexAfter := indexSnapshot(t, tx)
-			if tc.indexBytes && indexAfter == indexBefore {
-				t.Fatal("effective index did not record the successful add before the later failure")
-			}
-			if !tc.indexBytes && indexAfter != indexBefore {
-				t.Fatalf("effective index changed before the successful add: %s -> %s", indexBefore, indexAfter)
-			}
+			runRestageFailureCase(t, tc, repo, tx)
 		})
 	}
 }

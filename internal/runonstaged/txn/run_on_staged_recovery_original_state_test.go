@@ -153,6 +153,9 @@ func newSharedRecoveryBaselineFrom(t *testing.T, root string, repo gitx.Reposito
 
 // matches verifies the exact durable journal, index backup, effective index,
 // default repository index, and matched worktree bytes against the baseline.
+// It intentionally does not snapshot Git refs, file modes, or the test-owned
+// .lock diagnostic metadata: real recovery updates that lock metadata while
+// holding the lease, and these baselines cover durable evidence bytes only.
 func (b *sharedRecoveryBaseline) matches(t *testing.T, when string) bool {
 	t.Helper()
 	ok := true
@@ -209,6 +212,24 @@ func (b *sharedRecoveryBaseline) restoreJournal(t *testing.T) {
 	if !bytes.Equal(got, b.journal) {
 		t.Errorf("restored shared baseline journal = %d bytes, want exact %d-byte baseline", len(got), len(b.journal))
 	}
+}
+
+// withSharedReadOnlyBaseline runs one provably read-only case against a
+// parent-owned baseline. It verifies the exact durable evidence bytes before
+// the case and revalidates them during cleanup, even when the case fails. It
+// never resets Git refs, index bytes, worktree bytes, or journal bytes, because
+// a shared case must leave all of them untouched for the next case. The
+// baseline deliberately excludes Git refs/modes and the .lock diagnostic file,
+// which real recovery updates while holding the test-owned journal lease.
+func withSharedReadOnlyBaseline(t *testing.T, name string, baseline *sharedRecoveryBaseline, run func()) {
+	t.Helper()
+	if !baseline.matches(t, "before "+name) {
+		t.FailNow()
+	}
+	t.Cleanup(func() {
+		baseline.matches(t, "after "+name+" cleanup")
+	})
+	run()
 }
 
 func assertUnprovenOriginalStateRefusal(t *testing.T, want, root string, repo gitx.Repository, tx *Transaction, indexPath string) {

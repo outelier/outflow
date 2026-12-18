@@ -10,6 +10,19 @@ import (
 	"github.com/outelier/core/gitx"
 )
 
+const (
+	verifiedAbortIndexEnv     = "GIT_INDEX_FILE"
+	verifiedAbortPreCommitEnv = "OUTFLOW_INTERNAL_PRE_COMMIT"
+)
+
+// applyVerifiedAbortFinalEnv installs the environment that a completed
+// verifiedAbortFixture leaves active for its remaining test body. Both fresh
+// fixtures and shared subtests use the same final values.
+func applyVerifiedAbortFinalEnv(setenv func(string, string), indexPath string) {
+	setenv(verifiedAbortIndexEnv, indexPath)
+	setenv(verifiedAbortPreCommitEnv, "")
+}
+
 func verifiedAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal) {
 	t.Helper()
 	return verifiedAbortFixtureWithEnv(t, t.Setenv)
@@ -27,8 +40,8 @@ func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (git
 	if err := os.WriteFile(temp, fileBytes(t, repo.IndexPath), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	setenv("GIT_INDEX_FILE", temp)
-	setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "1")
+	setenv(verifiedAbortIndexEnv, temp)
+	setenv(verifiedAbortPreCommitEnv, "1")
 	tx, err := Begin(t.Context(), repo, "just-aborted")
 	if err != nil {
 		t.Fatal(err)
@@ -57,8 +70,7 @@ func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (git
 			t.Fatal(err)
 		}
 	}
-	setenv("GIT_INDEX_FILE", repo.IndexPath)
-	setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
+	applyVerifiedAbortFinalEnv(setenv, repo.IndexPath)
 	if err := os.Remove(temp); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +89,7 @@ func newSharedAbortRecoveryBaseline(t *testing.T) *sharedRecoveryBaseline {
 		value string
 		set   bool
 	}
-	names := []string{"GIT_INDEX_FILE", "OUTFLOW_INTERNAL_PRE_COMMIT"}
+	names := []string{verifiedAbortIndexEnv, verifiedAbortPreCommitEnv}
 	saved := make([]savedEnv, 0, len(names))
 	for _, name := range names {
 		value, ok := os.LookupEnv(name)
@@ -188,8 +200,7 @@ func runAbortRefusalCase(t *testing.T, name, root string, repo gitx.Repository, 
 // empty. t.Setenv restores any ambient values when the subtest completes.
 func runSharedAbortRefusalSubtest(t *testing.T, name string, baseline *sharedRecoveryBaseline) {
 	t.Helper()
-	t.Setenv("GIT_INDEX_FILE", baseline.repo.IndexPath)
-	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
+	applyVerifiedAbortFinalEnv(t.Setenv, baseline.repo.IndexPath)
 	if !baseline.matches(t, "before "+name) {
 		t.FailNow()
 	}
@@ -244,72 +255,119 @@ func TestSharedAbortRecoveryBaselineScopesAmbientEnvironment(t *testing.T) {
 	t.Setenv("GIT_INDEX_FILE", ambientIndex)
 	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", ambientPreCommit)
 	baseline := newSharedAbortRecoveryBaseline(t)
-	if got := os.Getenv("GIT_INDEX_FILE"); got != ambientIndex {
+	if got := os.Getenv(verifiedAbortIndexEnv); got != ambientIndex {
 		t.Fatalf("baseline construction changed ambient GIT_INDEX_FILE = %q, want %q", got, ambientIndex)
 	}
-	if got := os.Getenv("OUTFLOW_INTERNAL_PRE_COMMIT"); got != ambientPreCommit {
+	if got := os.Getenv(verifiedAbortPreCommitEnv); got != ambientPreCommit {
 		t.Fatalf("baseline construction changed ambient OUTFLOW_INTERNAL_PRE_COMMIT = %q, want %q", got, ambientPreCommit)
 	}
 	t.Run("shared", func(t *testing.T) {
 		runSharedAbortRefusalSubtest(t, "bad_handoff", baseline)
-		if got := os.Getenv("GIT_INDEX_FILE"); got != baseline.repo.IndexPath {
+		if got := os.Getenv(verifiedAbortIndexEnv); got != baseline.repo.IndexPath {
 			t.Fatalf("shared subtest GIT_INDEX_FILE = %q, want the fixture index %q", got, baseline.repo.IndexPath)
 		}
-		if got := os.Getenv("OUTFLOW_INTERNAL_PRE_COMMIT"); got != "" {
+		if got := os.Getenv(verifiedAbortPreCommitEnv); got != "" {
 			t.Fatalf("shared subtest OUTFLOW_INTERNAL_PRE_COMMIT = %q, want empty", got)
 		}
 	})
-	if got := os.Getenv("GIT_INDEX_FILE"); got != ambientIndex {
+	if got := os.Getenv(verifiedAbortIndexEnv); got != ambientIndex {
 		t.Fatalf("shared subtest did not restore ambient GIT_INDEX_FILE = %q, want %q", got, ambientIndex)
 	}
-	if got := os.Getenv("OUTFLOW_INTERNAL_PRE_COMMIT"); got != ambientPreCommit {
+	if got := os.Getenv(verifiedAbortPreCommitEnv); got != ambientPreCommit {
 		t.Fatalf("shared subtest did not restore ambient OUTFLOW_INTERNAL_PRE_COMMIT = %q, want %q", got, ambientPreCommit)
 	}
 }
 
+// runAbortRestoreFailureCase injects one recovery-time fault and proves the
+// refusal preserved the journal, index, and matched worktree bytes. The caller
+// owns fixture construction and cleanup.
+func runAbortRestoreFailureCase(t *testing.T, name string, repo gitx.Repository, tx *Transaction) {
+	t.Helper()
+	refProbe := fakeGitCommand("rev-parse", "--verify", "HEAD^{commit}")
+	wantBytes := "formatted\n"
+	switch name {
+	case "first_ref_check":
+		fakeGitAt(t, "bogus-at", refProbe, 1, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
+	case "second_ref_check":
+		fakeGitAt(t, "bogus-at", refProbe, 2, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
+	case "object_removed_before_restore":
+		fakeGitAt(t, "fail-at", fakeGitCommand("cat-file", "-e"), 3, nil)
+	case "final_worktree_check":
+		fakeGitAt(t, "bogus-at", fakeGitCommand("hash-object", "--no-filters", "--", "a.txt"), 2, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
+		wantBytes = "original\n"
+	case "final_ref_check":
+		fakeGitAt(t, "bogus-at", refProbe, 3, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
+		wantBytes = "original\n"
+	case "journal_sync":
+		dir := filepath.Dir(tx.journalPath)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		if probe, err := os.CreateTemp(dir, "write-probe-"); err == nil {
+			_ = probe.Close()
+			_ = os.Remove(probe.Name())
+			t.Skip("the runtime does not enforce directory write permissions")
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeGitAt(t, "chmod-at", refProbe, 3, map[string]string{fakeGitChmodEnv: "0500", fakeGitChmodPathEnv: dir})
+		wantBytes = "original\n"
+	}
+	beforeJournal, beforeIndex := fileBytes(t, tx.journalPath), fileBytes(t, repo.IndexPath)
+	got, err := Recover(t.Context(), repo, false)
+	requireRecovery(t, err, "")
+	if got.State != "required" || !bytes.Equal(fileBytes(t, tx.journalPath), beforeJournal) ||
+		!bytes.Equal(fileBytes(t, repo.IndexPath), beforeIndex) || readTestFile(t, tx.Root, "a.txt") != wantBytes {
+		t.Fatalf("unexpected state after recovery fault: %+v, %v", got, err)
+	}
+}
+
+// runSharedAbortRestoreFailureSubtest re-applies the environment the fresh
+// verifiedAbortFixture leaves active for the rest of a subtest: GIT_INDEX_FILE
+// names the repository index and OUTFLOW_INTERNAL_PRE_COMMIT is empty. t.Setenv
+// restores any ambient values when the subtest completes.
+func runSharedAbortRestoreFailureSubtest(t *testing.T, name string, baseline *sharedRecoveryBaseline) {
+	t.Helper()
+	applyVerifiedAbortFinalEnv(t.Setenv, baseline.repo.IndexPath)
+	withSharedReadOnlyBaseline(t, name, baseline, func() {
+		runAbortRestoreFailureCase(t, name, baseline.repo, baseline.tx)
+	})
+}
+
 func TestRecoverAbortedCommitRetainsEvidenceOnRestoreFailures(t *testing.T) {
-	for _, name := range []string{"first_ref_check", "second_ref_check", "object_removed_before_restore", "final_worktree_check", "final_ref_check", "journal_sync"} {
-		t.Run(name, func(t *testing.T) {
+	// The first three ref and object removals fail before restoreOriginalWorktree
+	// writes the matched worktree or advances the journal, so they share one
+	// verified abort baseline. The final worktree/ref checks and journal sync
+	// happen after worktree restoration or alter mtimes and permissions, so each
+	// retains a fresh fixture.
+	cases := []struct {
+		name           string
+		sharedReadOnly bool
+	}{
+		{name: "first_ref_check", sharedReadOnly: true},
+		{name: "second_ref_check", sharedReadOnly: true},
+		{name: "object_removed_before_restore", sharedReadOnly: true},
+		{name: "final_worktree_check"},
+		{name: "final_ref_check"},
+		{name: "journal_sync"},
+	}
+	var shared *sharedRecoveryBaseline
+	for _, tc := range cases {
+		if tc.sharedReadOnly {
+			if shared == nil {
+				shared = newSharedAbortRecoveryBaseline(t)
+			}
+			baseline := shared
+			t.Run(tc.name, func(t *testing.T) {
+				runSharedAbortRestoreFailureSubtest(t, tc.name, baseline)
+			})
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
 			repo, tx, _ := verifiedAbortFixture(t)
-			refProbe := fakeGitCommand("rev-parse", "--verify", "HEAD^{commit}")
-			wantBytes := "formatted\n"
-			switch name {
-			case "first_ref_check":
-				fakeGitAt(t, "bogus-at", refProbe, 1, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
-			case "second_ref_check":
-				fakeGitAt(t, "bogus-at", refProbe, 2, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
-			case "object_removed_before_restore":
-				fakeGitAt(t, "fail-at", fakeGitCommand("cat-file", "-e"), 3, nil)
-			case "final_worktree_check":
-				fakeGitAt(t, "bogus-at", fakeGitCommand("hash-object", "--no-filters", "--", "a.txt"), 2, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
-				wantBytes = "original\n"
-			case "final_ref_check":
-				fakeGitAt(t, "bogus-at", refProbe, 3, map[string]string{fakeGitOIDEnv: strings.Repeat("c", 40)})
-				wantBytes = "original\n"
-			case "journal_sync":
-				dir := filepath.Dir(tx.journalPath)
-				if err := os.Chmod(dir, 0o500); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-				if probe, err := os.CreateTemp(dir, "write-probe-"); err == nil {
-					_ = probe.Close()
-					_ = os.Remove(probe.Name())
-					t.Skip("the runtime does not enforce directory write permissions")
-				}
-				if err := os.Chmod(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				fakeGitAt(t, "chmod-at", refProbe, 3, map[string]string{fakeGitChmodEnv: "0500", fakeGitChmodPathEnv: dir})
-				wantBytes = "original\n"
-			}
-			beforeJournal, beforeIndex := fileBytes(t, tx.journalPath), fileBytes(t, repo.IndexPath)
-			got, err := Recover(t.Context(), repo, false)
-			requireRecovery(t, err, "")
-			if got.State != "required" || !bytes.Equal(fileBytes(t, tx.journalPath), beforeJournal) ||
-				!bytes.Equal(fileBytes(t, repo.IndexPath), beforeIndex) || readTestFile(t, tx.Root, "a.txt") != wantBytes {
-				t.Fatalf("unexpected state after recovery fault: %+v, %v", got, err)
-			}
+			runAbortRestoreFailureCase(t, tc.name, repo, tx)
 		})
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -667,19 +669,104 @@ func TestRestoreWithJournalRefusesErrorsAfterWorktreeRestore(t *testing.T) {
 	}
 }
 
+type observeRecoveredIndexSharing uint8
+
+const (
+	observeFreshFixture observeRecoveredIndexSharing = iota
+	observeInitialReadOnlyFixture
+	observeRestoredReadOnlyFixture
+)
+
+type observeRecoveredIndexCase struct {
+	name    string
+	sharing observeRecoveredIndexSharing
+	prepare func(t *testing.T, root string, tr *Transaction) // fresh fixtures only
+	install func(t *testing.T, tr *Transaction)
+	want    string
+	recover bool
+}
+
+// observeCloneHandledFields lists every composite Transaction field and how
+// cloneObserveRecoveredIndexTransaction treats it. requireObserveCloneCoverage
+// fails if a future field is added without updating this classification.
+var observeCloneHandledFields = map[string]struct{}{
+	"Repo":      {}, // shared read-only repository value
+	"Lease":     {}, // cleared on the clone; parent owns the lease
+	"Partial":   {}, // cloned slice
+	"Original":  {}, // deep-checkpointed maps
+	"Intended":  {}, // deep-checkpointed maps
+	"Verified":  {}, // deep-checkpointed maps
+	"partials":  {}, // cloned slice of value records
+	"matched":   {}, // cloned slice
+	"restaged":  {}, // cloned slice
+	"startedAt": {}, // immutable time.Time value copied by assignment
+}
+
+func requireObserveCloneCoverage(t *testing.T) {
+	t.Helper()
+	typ := reflect.TypeFor[Transaction]()
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		switch field.Type.Kind() {
+		case reflect.Slice, reflect.Map, reflect.Pointer, reflect.Interface, reflect.Struct:
+			if _, ok := observeCloneHandledFields[field.Name]; !ok {
+				t.Errorf("Transaction field %q is composite; classify it in cloneObserveRecoveredIndexTransaction", field.Name)
+			}
+		}
+	}
+}
+
+// cloneObserveRecoveredIndexTransaction deep-copies every mutable transaction
+// field observeRecoveredIndex or a case install hook may touch, so cases that
+// share a read-only repository baseline cannot leak in-memory state. The lease
+// stays owned by the baseline transaction and is never duplicated or closed.
+func cloneObserveRecoveredIndexTransaction(tr *Transaction) *Transaction {
+	clone := *tr
+	clone.Lease = nil
+	clone.Partial = slices.Clone(tr.Partial)
+	clone.Original = cloneCheckpoint(tr.Original)
+	clone.Intended = cloneCheckpoint(tr.Intended)
+	clone.Verified = cloneCheckpoint(tr.Verified)
+	clone.partials = slices.Clone(tr.partials)
+	clone.matched = slices.Clone(tr.matched)
+	clone.restaged = slices.Clone(tr.restaged)
+	return &clone
+}
+
+// runObserveRecoveredIndexCase drives one refusal against an already prepared
+// transaction and proves the refusal left the refused index, journal, backup,
+// and matched worktree untouched.
+func runObserveRecoveredIndexCase(t *testing.T, tc observeRecoveredIndexCase, root string, tr *Transaction) {
+	t.Helper()
+	realIndex := tr.IndexPath
+	indexBefore := fileBytes(t, realIndex)
+	journalBefore := fileBytes(t, tr.journalPath)
+	worktreeBefore := readTestFile(t, root, "a.txt")
+	if tc.install != nil {
+		tc.install(t, tr)
+	}
+	err := tr.observeRecoveredIndex(context.Background())
+	if tc.recover {
+		requireRecovery(t, err, tc.want)
+	} else {
+		requirePlainFailure(t, err, tc.want)
+	}
+	requireRecoveryWriteUntouched(t, realIndex, tr.journalPath, tr, indexBefore, journalBefore, worktreeBefore)
+}
+
 // TestObserveRecoveredIndexRefusesUnprovenIndex covers the recovered-entry
 // mismatch, unrelated-entry proof, and unreadable or corrupted index reads.
+// Refusals against the untouched interrupted-restage state share one baseline,
+// and the two refusals against the restored-original index share a second
+// baseline built directly into that state once through the production restore
+// step. Cases that stage unrelated entries, commit a foreign HEAD, or restore
+// the index themselves keep fresh fixtures.
 func TestObserveRecoveredIndexRefusesUnprovenIndex(t *testing.T) {
-	ctx := context.Background()
-	cases := []struct {
-		name    string
-		prepare func(t *testing.T, root string, tr *Transaction)
-		install func(t *testing.T, tr *Transaction)
-		want    string
-		recover bool
-	}{
+	requireObserveCloneCoverage(t)
+	cases := []observeRecoveredIndexCase{
 		{
 			name:    "recovered entry mismatch",
+			sharing: observeInitialReadOnlyFixture,
 			want:    "recovered index does not match the original staged entries",
 			recover: true,
 		},
@@ -714,18 +801,19 @@ func TestObserveRecoveredIndexRefusesUnprovenIndex(t *testing.T) {
 		},
 		{
 			name:    "unreadable backup index",
+			sharing: observeInitialReadOnlyFixture,
 			install: func(t *testing.T, _ *Transaction) { fakeGitAt(t, "fail-at", fakeGitCommand("ls-files"), 1, nil) },
 			want:    "injected git failure",
 		},
 		{
 			name:    "unreadable recovered index",
-			prepare: func(t *testing.T, _ string, tr *Transaction) { restoreOriginalIndex(t, tr) },
+			sharing: observeRestoredReadOnlyFixture,
 			install: func(t *testing.T, _ *Transaction) { fakeGitAt(t, "fail-at", fakeGitCommand("ls-files"), 2, nil) },
 			want:    "injected git failure",
 		},
 		{
 			name:    "corrupt recovered index",
-			prepare: func(t *testing.T, _ string, tr *Transaction) { restoreOriginalIndex(t, tr) },
+			sharing: observeRestoredReadOnlyFixture,
 			install: func(t *testing.T, _ *Transaction) {
 				fakeGitAt(t, "bogus-at", fakeGitCommand("ls-files"), 2, map[string]string{fakeGitOIDEnv: "not-an-index-record"})
 			},
@@ -733,7 +821,8 @@ func TestObserveRecoveredIndexRefusesUnprovenIndex(t *testing.T) {
 			recover: true,
 		},
 		{
-			name: "unreadable index checksum",
+			name:    "unreadable index checksum",
+			sharing: observeInitialReadOnlyFixture,
 			install: func(t *testing.T, tr *Transaction) {
 				blocked := filepath.Join(t.TempDir(), "index-directory")
 				if err := os.MkdirAll(blocked, 0o700); err != nil {
@@ -744,27 +833,46 @@ func TestObserveRecoveredIndexRefusesUnprovenIndex(t *testing.T) {
 			want: "",
 		},
 	}
+	var initial, restored *sharedRecoveryBaseline
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			root, tr, _ := recoveryReady(t)
-			if tc.prepare != nil {
-				tc.prepare(t, root, tr)
+		if tc.sharing != observeFreshFixture && tc.prepare != nil {
+			t.Fatalf("%s: shared observe case must not carry a fresh prepare hook; build its state in the shared baseline", tc.name)
+		}
+		switch tc.sharing {
+		case observeInitialReadOnlyFixture:
+			if initial == nil {
+				root, tr, _ := recoveryReady(t)
+				initial = newSharedRecoveryBaselineFrom(t, root, *tr.Repo, tr, tr.IndexPath, "a.txt", "b.txt", "untracked.txt")
 			}
-			realIndex := tr.IndexPath
-			indexBefore := fileBytes(t, realIndex)
-			journalBefore := fileBytes(t, tr.journalPath)
-			worktreeBefore := readTestFile(t, root, "a.txt")
-			if tc.install != nil {
-				tc.install(t, tr)
+			baseline := initial
+			t.Run(tc.name, func(t *testing.T) {
+				withSharedReadOnlyBaseline(t, tc.name, baseline, func() {
+					runObserveRecoveredIndexCase(t, tc, baseline.root, cloneObserveRecoveredIndexTransaction(baseline.tx))
+				})
+			})
+		case observeRestoredReadOnlyFixture:
+			if restored == nil {
+				root, tr, _ := recoveryReady(t)
+				restoreOriginalIndex(t, tr)
+				restored = newSharedRecoveryBaselineFrom(t, root, *tr.Repo, tr, tr.IndexPath, "a.txt", "b.txt", "untracked.txt")
 			}
-			err := tr.observeRecoveredIndex(ctx)
-			if tc.recover {
-				requireRecovery(t, err, tc.want)
-			} else {
-				requirePlainFailure(t, err, tc.want)
-			}
-			requireRecoveryWriteUntouched(t, realIndex, tr.journalPath, tr, indexBefore, journalBefore, worktreeBefore)
-		})
+			baseline := restored
+			t.Run(tc.name, func(t *testing.T) {
+				withSharedReadOnlyBaseline(t, tc.name, baseline, func() {
+					runObserveRecoveredIndexCase(t, tc, baseline.root, cloneObserveRecoveredIndexTransaction(baseline.tx))
+				})
+			})
+		case observeFreshFixture:
+			t.Run(tc.name, func(t *testing.T) {
+				root, tr, _ := recoveryReady(t)
+				if tc.prepare != nil {
+					tc.prepare(t, root, tr)
+				}
+				runObserveRecoveredIndexCase(t, tc, root, tr)
+			})
+		default:
+			t.Fatalf("%s: unknown observe sharing classification %d", tc.name, tc.sharing)
+		}
 	}
 }
 
