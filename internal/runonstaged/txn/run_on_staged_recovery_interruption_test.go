@@ -55,8 +55,10 @@ func interruptedRestageIndexFixture(t *testing.T, alternate bool, id string) (st
 	if err := tx.Prepare(t.Context(), []string{"a.txt"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.IsolateUnstaged(t.Context(), []string{"a.txt"}); err != nil {
-		t.Fatal(err)
+	// The fixture stages the exact worktree contents, so Prepare finds no
+	// partially staged paths and StartTasks may follow directly.
+	if len(tx.partials) != 0 {
+		t.Fatalf("fixture prepared %d partial paths, want none", len(tx.partials))
 	}
 	if err := tx.StartTasks(t.Context()); err != nil {
 		t.Fatal(err)
@@ -105,7 +107,8 @@ func TestRecoverInterruptedRestageVerifiedAndIntendedProofs(t *testing.T) {
 			role = IndexAlternateStandalone
 		}
 		t.Run(role, func(t *testing.T) {
-			parallelLeaseTest(t)
+			// Role groups stay sequential inside the parallel top-level test so
+			// their parallel leaves do not queue behind an extra parent barrier.
 			t.Run("verified_checkpoint_restores", func(t *testing.T) {
 				parallelLeaseTest(t)
 				root, repo, tx, indexPath, defaultBefore := interruptedRestageIndexFixture(t, alternate, "interrupted-verified")
@@ -212,8 +215,10 @@ func restagingBeforeIndexWriteFixture(t *testing.T, alternate bool, id string) (
 	if err := tx.Prepare(t.Context(), []string{"a.txt"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.IsolateUnstaged(t.Context(), []string{"a.txt"}); err != nil {
-		t.Fatal(err)
+	// The fixture stages the exact worktree contents, so Prepare finds no
+	// partially staged paths and StartTasks may follow directly.
+	if len(tx.partials) != 0 {
+		t.Fatalf("fixture prepared %d partial paths, want none", len(tx.partials))
 	}
 	if err := tx.StartTasks(t.Context()); err != nil {
 		t.Fatal(err)

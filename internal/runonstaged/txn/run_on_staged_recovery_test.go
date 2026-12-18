@@ -49,8 +49,10 @@ func interruptedRestageWithFlags(t *testing.T, preserveFlag bool) (string, gitx.
 	if err := tx.Prepare(t.Context(), []string{"a.txt"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.IsolateUnstaged(t.Context(), []string{"a.txt"}); err != nil {
-		t.Fatal(err)
+	// The fixture stages the exact worktree contents, so Prepare finds no
+	// partially staged paths and StartTasks may follow directly.
+	if len(tx.partials) != 0 {
+		t.Fatalf("fixture prepared %d partial paths, want none", len(tx.partials))
 	}
 	if err := tx.StartTasks(t.Context()); err != nil {
 		t.Fatal(err)

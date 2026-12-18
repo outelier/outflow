@@ -87,7 +87,7 @@ func TestBeginRejectsGitPathAndMergeMetadataFailures(t *testing.T) {
 
 // restageFixture creates a transaction at PhaseRunning whose observed task
 // output differs from the staged blob, so Restage must attempt an index write.
-func restageFixture(t *testing.T, id string) (gitx.Repository, *Transaction) {
+func restageFixture(t *testing.T, id string) (gitx.Repository, *Transaction, string) {
 	t.Helper()
 	ctx := context.Background()
 	root, repo := seedRepository(t, seedCommittedOriginal)
@@ -110,7 +110,7 @@ func restageFixture(t *testing.T, id string) (gitx.Repository, *Transaction) {
 	if tx.phase != PhaseRunning {
 		t.Fatalf("phase = %q, want %q", tx.phase, PhaseRunning)
 	}
-	return repo, tx
+	return repo, tx, journalPath(t, repo)
 }
 
 type restageFailureCase struct {
@@ -128,15 +128,15 @@ type restageFailureCase struct {
 
 // runRestageFailureCase drives one refusal case against a prepared repository
 // and transaction. The caller owns fixture construction and cleanup.
-func runRestageFailureCase(t *testing.T, tc restageFailureCase, repo gitx.Repository, tx *Transaction) {
+func runRestageFailureCase(t *testing.T, tc restageFailureCase, repo gitx.Repository, tx *Transaction, journal string) {
 	t.Helper()
 	indexBefore := indexSnapshot(t, tx)
-	journalBefore := mustReadJournal(t, journalPath(t, repo))
+	journalBefore := mustReadJournal(t, journal)
 	backupBefore := fileSHA(t, tx.backupPath)
 	if backupBefore != journalBefore.Original.IndexSHA256 {
 		t.Fatalf("backup digest = %s, want original %s", backupBefore, journalBefore.Original.IndexSHA256)
 	}
-	journalBytesBefore := phaseJournalBytes(t, repo)
+	journalBytesBefore := journalBytesAt(t, journal)
 
 	env := map[string]string{fakeGitCountEnv: tc.count}
 	if tc.mode == "fail-at" || tc.mode == "bogus-at" {
@@ -160,9 +160,9 @@ func runRestageFailureCase(t *testing.T, tc restageFailureCase, repo gitx.Reposi
 	if !strings.Contains(err.Error(), tc.wantErr) {
 		t.Fatalf("error = %q, want %q", err, tc.wantErr)
 	}
-	phaseRequireEvidence(t, tx, repo, tc.phase)
+	phaseRequireEvidenceAt(t, tx, journal, tc.phase)
 
-	journalAfter := mustReadJournal(t, journalPath(t, repo))
+	journalAfter := mustReadJournal(t, journal)
 	backupAfter := fileSHA(t, tx.backupPath)
 	if backupAfter != journalAfter.Original.IndexSHA256 {
 		t.Fatalf("backup digest = %s, want original %s", backupAfter, journalAfter.Original.IndexSHA256)
@@ -170,7 +170,7 @@ func runRestageFailureCase(t *testing.T, tc restageFailureCase, repo gitx.Reposi
 	if backupAfter != backupBefore {
 		t.Fatalf("backup bytes changed: %s -> %s", backupBefore, backupAfter)
 	}
-	if tc.phase == PhaseRunning && string(phaseJournalBytes(t, repo)) != string(journalBytesBefore) {
+	if tc.phase == PhaseRunning && string(journalBytesAt(t, journal)) != string(journalBytesBefore) {
 		t.Fatal("journal bytes changed while the transaction stayed in PhaseRunning")
 	}
 	indexAfter := indexSnapshot(t, tx)
@@ -281,26 +281,28 @@ func TestRestageRejectsPostJournalGitFailures(t *testing.T) {
 		},
 	}
 	var shared *sharedRecoveryBaseline
+	var sharedJournal string
 	for _, tc := range cases {
 		if tc.sharedReadOnly {
 			if tc.indexBytes {
 				t.Fatalf("%s: shared read-only case must not stage index bytes", tc.name)
 			}
 			if shared == nil {
-				repo, tx := restageFixture(t, "restage-failure-readonly-shared")
+				repo, tx, journal := restageFixture(t, "restage-failure-readonly-shared")
 				shared = newSharedRecoveryBaselineFrom(t, tx.Root, repo, tx, tx.IndexPath, "a.txt")
+				sharedJournal = journal
 			}
 			baseline := shared
 			t.Run(tc.name, func(t *testing.T) {
 				withSharedReadOnlyBaseline(t, tc.name, baseline, func() {
-					runRestageFailureCase(t, tc, baseline.repo, baseline.tx)
+					runRestageFailureCase(t, tc, baseline.repo, baseline.tx, sharedJournal)
 				})
 			})
 			continue
 		}
 		t.Run(tc.name, func(t *testing.T) {
-			repo, tx := restageFixture(t, "restage-failure-"+tc.name)
-			runRestageFailureCase(t, tc, repo, tx)
+			repo, tx, journal := restageFixture(t, "restage-failure-"+tc.name)
+			runRestageFailureCase(t, tc, repo, tx, journal)
 		})
 	}
 }

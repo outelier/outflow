@@ -97,27 +97,37 @@ func phaseReachVerifying(t *testing.T, tx *Transaction) {
 	}
 }
 
-func phaseJournalBytes(t *testing.T, repo gitx.Repository) []byte {
+func journalBytesAt(t *testing.T, path string) []byte {
 	t.Helper()
-	data, err := os.ReadFile(journalPath(t, repo))
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return data
 }
 
+func phaseJournalBytes(t *testing.T, repo gitx.Repository) []byte {
+	t.Helper()
+	return journalBytesAt(t, journalPath(t, repo))
+}
+
 // phaseRequireEvidence proves the journal, index backup, and transaction
 // directory survive a refusal at the expected durable phase.
 func phaseRequireEvidence(t *testing.T, tx *Transaction, repo gitx.Repository, wantPhase string) {
 	t.Helper()
+	phaseRequireEvidenceAt(t, tx, journalPath(t, repo), wantPhase)
+}
+
+func phaseRequireEvidenceAt(t *testing.T, tx *Transaction, journal, wantPhase string) {
+	t.Helper()
 	if tx.phase != wantPhase {
 		t.Fatalf("transaction phase = %q, want %q", tx.phase, wantPhase)
 	}
-	journal := mustReadJournal(t, journalPath(t, repo))
-	if journal.Phase != wantPhase {
-		t.Fatalf("journal phase = %q, want %q", journal.Phase, wantPhase)
+	parsed := mustReadJournal(t, journal)
+	if parsed.Phase != wantPhase {
+		t.Fatalf("journal phase = %q, want %q", parsed.Phase, wantPhase)
 	}
-	for _, path := range []string{journalPath(t, repo), tx.backupPath, tx.Dir} {
+	for _, path := range []string{journal, tx.backupPath, tx.Dir} {
 		if _, err := os.Lstat(path); err != nil {
 			t.Fatalf("retained evidence %s is missing: %v", path, err)
 		}

@@ -50,8 +50,10 @@ func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (git
 	if err := tx.Prepare(t.Context(), paths); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.IsolateUnstaged(t.Context(), paths); err != nil {
-		t.Fatal(err)
+	// The fixture stages the exact worktree contents, so Prepare finds no
+	// partially staged paths and StartTasks may follow directly.
+	if len(tx.partials) != 0 {
+		t.Fatalf("fixture prepared %d partial paths, want none", len(tx.partials))
 	}
 	if err := tx.StartTasks(t.Context()); err != nil {
 		t.Fatal(err)
