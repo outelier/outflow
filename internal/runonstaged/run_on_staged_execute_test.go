@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -203,11 +204,40 @@ func schedulerHelperCommand(t *testing.T, mode string, args ...string) []string 
 	return append(argv, args...)
 }
 
+// schedulerHelperEnv builds the environment for one scheduler helper task.
+// Outside coverage it only enables the helper. Under coverage each helper
+// task gets its own test-owned GOCOVERDIR that is removed with the test, so
+// concurrent helper exits never race on shared coverage metadata and no
+// caller-owned path is touched. Caller entries stay last and override the
+// base entries exactly as task.Env does.
+func schedulerHelperEnv(t *testing.T, env ...string) []string {
+	t.Helper()
+	entries := []string{"RUN_ON_STAGED_EXECUTE_HELPER=1"}
+	if dir := schedulerHelperCoverageDir(t, env); dir != "" {
+		entries = append(entries, "GOCOVERDIR="+dir)
+	}
+	return append(entries, env...)
+}
+
+func schedulerHelperCoverageDir(t *testing.T, callerEnv []string) string {
+	t.Helper()
+	if testing.CoverMode() == "" {
+		return ""
+	}
+	for _, entry := range callerEnv {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "GOCOVERDIR" || (runtime.GOOS == "windows" && strings.EqualFold(key, "GOCOVERDIR")) {
+			return ""
+		}
+	}
+	return t.TempDir()
+}
+
 func schedulerHelperTask(t *testing.T, name string, matched, env []string, mode string, args ...string) PlannedTask {
 	t.Helper()
 	return PlannedTask{
 		Name:     name,
-		Env:      append([]string{"RUN_ON_STAGED_EXECUTE_HELPER=1"}, env...),
+		Env:      schedulerHelperEnv(t, env...),
 		Commands: [][]string{schedulerHelperCommand(t, mode, args...)},
 		Matched:  schedulerSet(matched...),
 	}
@@ -412,7 +442,7 @@ func TestRunTasksExecutesCommandsSequentiallyAndStopsAfterFailure(t *testing.T) 
 	t.Run("passing commands run in plan order", func(t *testing.T) {
 		task := PlannedTask{
 			Name: "ordered",
-			Env:  []string{"RUN_ON_STAGED_EXECUTE_HELPER=1"},
+			Env:  schedulerHelperEnv(t),
 			Commands: [][]string{
 				schedulerHelperCommand(t, "emit", "out", "one"),
 				schedulerHelperCommand(t, "emit", "out", "two"),
@@ -439,7 +469,7 @@ func TestRunTasksExecutesCommandsSequentiallyAndStopsAfterFailure(t *testing.T) 
 		marker := filepath.Join(t.TempDir(), "must-not-run")
 		task := PlannedTask{
 			Name: "stop",
-			Env:  []string{"RUN_ON_STAGED_EXECUTE_HELPER=1"},
+			Env:  schedulerHelperEnv(t),
 			Commands: [][]string{
 				schedulerHelperCommand(t, "emit", "out", "first"),
 				schedulerHelperCommand(t, "fail", "boom"),
@@ -471,7 +501,7 @@ func TestRunTaskExecutesExpandedBatchesInPlanOrderAndStopsAtFirstFailure(t *test
 	logPath := filepath.Join(t.TempDir(), "batches.log")
 	task := PlannedTask{
 		Name: "batches",
-		Env:  []string{"RUN_ON_STAGED_EXECUTE_HELPER=1"},
+		Env:  schedulerHelperEnv(t),
 		Commands: [][]string{
 			schedulerHelperCommand(t, "batch-record", logPath, "batch-1", "a.go", "b.go"),
 			schedulerHelperCommand(t, "batch-record", logPath, "batch-2", "c.go"),
@@ -657,6 +687,230 @@ func TestRunTasksUsesTaskEnvironment(t *testing.T) {
 	}
 	if got, want := stdout.String(), "[env-task] value\n"; got != want {
 		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestRunTasksIsolatesHelperCoverageDirectories(t *testing.T) {
+	inherited := os.Getenv("GOCOVERDIR")
+	var dirs []string
+	t.Run("isolated", func(t *testing.T) {
+		tasks := []PlannedTask{
+			schedulerHelperTask(t, "a", nil, nil, "env", "GOCOVERDIR"),
+			schedulerHelperTask(t, "b", nil, nil, "env", "GOCOVERDIR"),
+		}
+		var stdout, stderr bytes.Buffer
+		summaries, err := runTasks(context.Background(), tasks, 2, &stdout, &stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", stderr.String())
+		}
+		for _, summary := range summaries {
+			if summary.Status != StatusPassed {
+				t.Fatalf("%s status = %q, want %q", summary.Name, summary.Status, StatusPassed)
+			}
+		}
+		if got := os.Getenv("GOCOVERDIR"); got != inherited {
+			t.Fatalf("process GOCOVERDIR = %q, want %q unchanged", got, inherited)
+		}
+		values := make(map[string]string, 2)
+		for _, line := range strings.Split(stdout.String(), "\n") {
+			if line == "" {
+				continue
+			}
+			name, dir, ok := strings.Cut(strings.TrimPrefix(line, "["), "] ")
+			if !ok {
+				t.Fatalf("unexpected helper output %q", line)
+			}
+			values[name] = dir
+		}
+		if len(values) != 2 {
+			t.Fatalf("helper coverage outputs = %v, want two", values)
+		}
+		if testing.CoverMode() == "" {
+			for _, name := range []string{"a", "b"} {
+				if values[name] != inherited {
+					t.Fatalf("%s helper GOCOVERDIR = %q, want inherited %q without coverage", name, values[name], inherited)
+				}
+			}
+			return
+		}
+		base := os.Getenv("GOTMPDIR")
+		if base == "" {
+			base = os.TempDir()
+		}
+		seen := make(map[string]string, 2)
+		for _, name := range []string{"a", "b"} {
+			dir := values[name]
+			if dir == "" {
+				t.Fatalf("%s helper GOCOVERDIR is empty", name)
+			}
+			if dir == inherited {
+				t.Fatalf("%s helper inherited shared GOCOVERDIR %q", name, dir)
+			}
+			if other, duplicate := seen[dir]; duplicate {
+				t.Fatalf("%s and %s helpers share GOCOVERDIR %q", name, other, dir)
+			}
+			seen[dir] = name
+			info, err := os.Stat(dir)
+			if err != nil {
+				t.Fatalf("%s helper GOCOVERDIR %q: %v", name, dir, err)
+			}
+			if !info.IsDir() {
+				t.Fatalf("%s helper GOCOVERDIR %q is not a directory", name, dir)
+			}
+			rel, err := filepath.Rel(base, dir)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				t.Fatalf("%s helper GOCOVERDIR %q is outside test temp root %q", name, dir, base)
+			}
+			dirs = append(dirs, dir)
+		}
+	})
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("helper GOCOVERDIR %q was not cleaned up: %v", dir, err)
+		}
+	}
+}
+
+func TestRunTasksSchedulerHelperHonorsCallerCoverageEnvironment(t *testing.T) {
+	parent := t.TempDir()
+	caller := filepath.Join(parent, "caller-gocoverdir")
+	if err := os.Mkdir(caller, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inherited, hadInherited := os.LookupEnv("GOCOVERDIR")
+	task := schedulerHelperTask(t, "caller", nil, []string{"GOCOVERDIR=" + caller}, "env", "GOCOVERDIR")
+	if got, want := task.Env, []string{"RUN_ON_STAGED_EXECUTE_HELPER=1", "GOCOVERDIR=" + caller}; strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("task Env = %q, want %q", got, want)
+	}
+	var stdout, stderr bytes.Buffer
+	summaries, err := runTasks(context.Background(), []PlannedTask{task}, 1, &stdout, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summaries[0].Status != StatusPassed {
+		t.Fatalf("status = %q, want %q", summaries[0].Status, StatusPassed)
+	}
+	if got, want := stdout.String(), "[caller] "+caller+"\n"; got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+	gotInherited, gotHadInherited := os.LookupEnv("GOCOVERDIR")
+	if gotInherited != inherited || gotHadInherited != hadInherited {
+		t.Fatalf("process GOCOVERDIR = %q (set %t), want %q (set %t)", gotInherited, gotHadInherited, inherited, hadInherited)
+	}
+	after, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 1 || after[0].Name() != "caller-gocoverdir" {
+		t.Fatalf("caller parent entries = %v, want only caller-gocoverdir", after)
+	}
+}
+
+func TestRunTasksSchedulerHelperCoverageFollowsCoverMode(t *testing.T) {
+	task := schedulerHelperTask(t, "plain", nil, []string{"SCHED_ENV=value"}, "env", "SCHED_ENV")
+	var coverageEntries []string
+	for _, entry := range task.Env {
+		if strings.HasPrefix(entry, "GOCOVERDIR=") {
+			coverageEntries = append(coverageEntries, entry)
+		}
+	}
+	if testing.CoverMode() == "" {
+		if len(coverageEntries) != 0 {
+			t.Fatalf("task Env unexpectedly contains %q without coverage", coverageEntries)
+		}
+	} else {
+		if len(coverageEntries) != 1 {
+			t.Fatalf("task Env coverage entries = %q, want one under coverage", coverageEntries)
+		}
+		dir := strings.TrimPrefix(coverageEntries[0], "GOCOVERDIR=")
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("helper GOCOVERDIR %q: %v", dir, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("helper GOCOVERDIR %q is not a directory", dir)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	summaries, err := runTasks(context.Background(), []PlannedTask{task}, 1, &stdout, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summaries[0].Status != StatusPassed {
+		t.Fatalf("status = %q, want %q", summaries[0].Status, StatusPassed)
+	}
+	if got, want := stdout.String(), "[plain] value\n"; got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestRunTasksSchedulerHelpersDoNotMutateProcessEnvironmentInParallel(t *testing.T) {
+	t.Parallel()
+	before, hadBefore := os.LookupEnv("GOCOVERDIR")
+	tasks := []PlannedTask{
+		schedulerHelperTask(t, "a", nil, nil, "emit", "out", "a"),
+		schedulerHelperTask(t, "b", nil, nil, "emit", "out", "b"),
+	}
+	seen := make(map[string]int, 2)
+	for i, task := range tasks {
+		var dir string
+		for _, entry := range task.Env {
+			if strings.HasPrefix(entry, "GOCOVERDIR=") {
+				if dir != "" {
+					t.Fatalf("task %d has duplicate GOCOVERDIR entries: %q", i, task.Env)
+				}
+				dir = strings.TrimPrefix(entry, "GOCOVERDIR=")
+			}
+		}
+		if testing.CoverMode() == "" {
+			if dir != "" {
+				t.Fatalf("task %d unexpectedly has GOCOVERDIR %q without coverage", i, dir)
+			}
+			continue
+		}
+		if dir == "" {
+			t.Fatalf("task %d is missing GOCOVERDIR under coverage", i)
+		}
+		if before != "" && dir == before {
+			t.Fatalf("task %d inherited shared GOCOVERDIR %q", i, dir)
+		}
+		if other, duplicate := seen[dir]; duplicate {
+			t.Fatalf("tasks %d and %d share GOCOVERDIR %q", other, i, dir)
+		}
+		seen[dir] = i
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("task %d GOCOVERDIR %q: %v", i, dir, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("task %d GOCOVERDIR %q is not a directory", i, dir)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	summaries, err := runTasks(context.Background(), tasks, 2, &stdout, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, summary := range summaries {
+		if summary.Status != StatusPassed {
+			t.Fatalf("%s status = %q, want %q", summary.Name, summary.Status, StatusPassed)
+		}
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+	after, hadAfter := os.LookupEnv("GOCOVERDIR")
+	if before != after || hadBefore != hadAfter {
+		t.Fatalf("process GOCOVERDIR = %q (set %t), want %q (set %t)", after, hadAfter, before, hadBefore)
 	}
 }
 
