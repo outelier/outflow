@@ -47,7 +47,9 @@ func indexEntriesAt(t *testing.T, repo gitx.Repository, indexPath, path string) 
 // independently staged regular matched file and conflict.txt is an unrelated
 // conflict left unmerged at stages 1, 2, and 3. For an alternate index it builds
 // a separate index carrying those same conflict stages instead of changing the
-// real index. The returned index path is the effective index for the test.
+// real index or the process environment. The returned repository keeps its
+// default index; the returned index path is the explicit effective index for
+// the transaction.
 func stagedUnmergedFixture(t *testing.T, alternate bool) (string, gitx.Repository, string) {
 	t.Helper()
 	root, repo := testRepo(t)
@@ -87,8 +89,40 @@ func stagedUnmergedFixture(t *testing.T, alternate bool) (string, gitx.Repositor
 	runGitIndexInput(t, repo, alternateIndex, input.String(), "update-index", "--index-info")
 	writeTestFile(t, root, "a.txt", "matched\n")
 	runGitIndex(t, repo, alternateIndex, "add", "--", "a.txt")
-	t.Setenv("GIT_INDEX_FILE", alternateIndex)
 	return root, repo, alternateIndex
+}
+
+// beginUnmergedTransaction starts a transaction against the explicit effective
+// index on a local repository value without changing the process environment,
+// then proves the transaction and prepared journal use that index for the
+// expected standalone role.
+func beginUnmergedTransaction(t *testing.T, repo gitx.Repository, indexPath, id string, alternate bool) *Transaction {
+	t.Helper()
+	role := IndexReal
+	if alternate {
+		role = IndexAlternateStandalone
+	}
+	if got := EffectiveIndexPath(repo); got != filepath.Clean(repo.IndexPath) {
+		t.Fatalf("fixture default repository effective index = %q, want %q", got, filepath.Clean(repo.IndexPath))
+	}
+	transactionRepo := repo
+	transactionRepo.IndexPath = indexPath
+	if got := EffectiveIndexPath(transactionRepo); got != filepath.Clean(indexPath) {
+		t.Fatalf("fixture transaction effective index = %q, want %q", got, filepath.Clean(indexPath))
+	}
+	tx, err := Begin(t.Context(), transactionRepo, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Close() })
+	if tx.IndexPath != filepath.Clean(indexPath) || tx.IndexRole != role {
+		t.Fatalf("fixture transaction index = %q (%s), want %q (%s)", tx.IndexPath, tx.IndexRole, filepath.Clean(indexPath), role)
+	}
+	journal := mustReadJournal(t, tx.journalPath)
+	if journal.IndexRole != role || journal.Original.IndexPath != filepath.Clean(indexPath) {
+		t.Fatalf("fixture journal index = %q (%s), want %q (%s)", journal.Original.IndexPath, journal.IndexRole, filepath.Clean(indexPath), role)
+	}
+	return tx
 }
 
 // preparedUnmergedTransaction returns a prepared transaction over the
@@ -96,11 +130,7 @@ func stagedUnmergedFixture(t *testing.T, alternate bool) (string, gitx.Repositor
 func preparedUnmergedTransaction(t *testing.T, alternate bool) (gitx.Repository, *Transaction, string) {
 	t.Helper()
 	_, repo, indexPath := stagedUnmergedFixture(t, alternate)
-	tx, err := Begin(t.Context(), repo, "unmerged-index")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tx.Close() })
+	tx := beginUnmergedTransaction(t, repo, indexPath, "unmerged-index", alternate)
 	if err := tx.Prepare(t.Context(), []string{"a.txt"}); err != nil {
 		t.Fatal(err)
 	}
@@ -127,14 +157,7 @@ func preparedSoleStageTransaction(t *testing.T, alternate bool) (gitx.Repository
 	runGitIndexInput(t, repo, indexPath, input, "update-index", "--index-info")
 	writeTestFile(t, root, "a.txt", "matched\n")
 	runGitIndex(t, repo, indexPath, "add", "--", "a.txt")
-	if alternate {
-		t.Setenv("GIT_INDEX_FILE", indexPath)
-	}
-	tx, err := Begin(t.Context(), repo, "unmerged-sole-stage")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tx.Close() })
+	tx := beginUnmergedTransaction(t, repo, indexPath, "unmerged-sole-stage", alternate)
 	if err := tx.Prepare(t.Context(), []string{"a.txt"}); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +168,7 @@ func preparedSoleStageTransaction(t *testing.T, alternate bool) (gitx.Repository
 // commits transactionally while an unchanged unrelated conflict keeps all three
 // stages across restaging and finalization for both standalone index roles.
 func TestUnrelatedUnmergedIndexIsPreserved(t *testing.T) {
+	parallelLeaseTest(t)
 	ctx := context.Background()
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
@@ -152,6 +176,7 @@ func TestUnrelatedUnmergedIndexIsPreserved(t *testing.T) {
 			role = IndexAlternateStandalone
 		}
 		t.Run(role, func(t *testing.T) {
+			parallelLeaseTest(t)
 			root, repo, indexPath := stagedUnmergedFixture(t, alternate)
 			defaultIndex := repo.IndexPath
 			defaultBefore := fileBytes(t, defaultIndex)
@@ -164,11 +189,7 @@ func TestUnrelatedUnmergedIndexIsPreserved(t *testing.T) {
 				t.Fatalf("conflict stages before transaction = %+v, want 3", before)
 			}
 
-			tx, err := Begin(ctx, repo, "unmerged-preserved")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = tx.Close() })
+			tx := beginUnmergedTransaction(t, repo, indexPath, "unmerged-preserved", alternate)
 			if err := tx.Prepare(ctx, []string{"a.txt"}); err != nil {
 				t.Fatal(err)
 			}
@@ -205,6 +226,7 @@ func TestUnrelatedUnmergedIndexIsPreserved(t *testing.T) {
 // mode and removing a stage must all be refused, while a sole-stage baseline
 // allows the gained-stage refusal to be exercised.
 func TestVerifyUnrelatedUnmergedIndexRefusals(t *testing.T) {
+	parallelLeaseTest(t)
 	ctx := context.Background()
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
@@ -213,6 +235,7 @@ func TestVerifyUnrelatedUnmergedIndexRefusals(t *testing.T) {
 		}
 		t.Run(role, func(t *testing.T) {
 			t.Run("changed stage object", func(t *testing.T) {
+				parallelLeaseTest(t)
 				repo, tx, indexPath := preparedUnmergedTransaction(t, alternate)
 				before := indexEntriesAt(t, repo, indexPath, "conflict.txt")
 				if len(before) != 3 {
@@ -231,6 +254,7 @@ func TestVerifyUnrelatedUnmergedIndexRefusals(t *testing.T) {
 			})
 
 			t.Run("changed stage mode", func(t *testing.T) {
+				parallelLeaseTest(t)
 				repo, tx, indexPath := preparedUnmergedTransaction(t, alternate)
 				before := indexEntriesAt(t, repo, indexPath, "conflict.txt")
 				if len(before) != 3 || before[0].Stage != "1" {
@@ -245,6 +269,7 @@ func TestVerifyUnrelatedUnmergedIndexRefusals(t *testing.T) {
 			})
 
 			t.Run("removed stage", func(t *testing.T) {
+				parallelLeaseTest(t)
 				repo, tx, indexPath := preparedUnmergedTransaction(t, alternate)
 				before := indexEntriesAt(t, repo, indexPath, "conflict.txt")
 				if len(before) != 3 {
@@ -267,6 +292,7 @@ func TestVerifyUnrelatedUnmergedIndexRefusals(t *testing.T) {
 			})
 
 			t.Run("added stage", func(t *testing.T) {
+				parallelLeaseTest(t)
 				repo, tx, indexPath := preparedSoleStageTransaction(t, alternate)
 				before := indexEntriesAt(t, repo, indexPath, "conflict.txt")
 				if len(before) != 1 || before[0].Stage != "1" {
@@ -293,11 +319,7 @@ func interruptedUnmergedRestage(t *testing.T, alternate bool) (string, gitx.Repo
 	root, repo, indexPath := stagedUnmergedFixture(t, alternate)
 	defaultIndex := repo.IndexPath
 	defaultBefore := fileBytes(t, defaultIndex)
-	tx, err := Begin(ctx, repo, "recover-unmerged")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tx.Close() })
+	tx := beginUnmergedTransaction(t, repo, indexPath, "recover-unmerged", alternate)
 	if err := tx.Prepare(ctx, []string{"a.txt"}); err != nil {
 		t.Fatal(err)
 	}
@@ -317,21 +339,20 @@ func interruptedUnmergedRestage(t *testing.T, alternate bool) (string, gitx.Repo
 	if err := tx.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if alternate {
-		t.Setenv("GIT_INDEX_FILE", "")
-	}
 	return root, repo, tx, indexPath, defaultBefore
 }
 
 // TestRecoverPreservesUnrelatedUnmergedIndex proves dry and real recovery both
 // restore the matched entry while preserving every unrelated conflict stage.
 func TestRecoverPreservesUnrelatedUnmergedIndex(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {
 			role = IndexAlternateStandalone
 		}
 		t.Run(role, func(t *testing.T) {
+			parallelLeaseTest(t)
 			root, repo, tx, indexPath, defaultBefore := interruptedUnmergedRestage(t, alternate)
 			before := indexEntriesAt(t, repo, indexPath, "conflict.txt")
 			if len(before) != 3 {
@@ -383,12 +404,14 @@ func TestRecoverPreservesUnrelatedUnmergedIndex(t *testing.T) {
 // proof still refuses a changed unrelated conflict stage and preserves the
 // journal, backup, effective index, and matched worktree for dry and real runs.
 func TestRecoverRefusesChangedUnrelatedUnmergedStage(t *testing.T) {
+	parallelLeaseTest(t)
 	for _, alternate := range []bool{false, true} {
 		role := IndexReal
 		if alternate {
 			role = IndexAlternateStandalone
 		}
 		t.Run(role, func(t *testing.T) {
+			parallelLeaseTest(t)
 			root, repo, tx, indexPath, defaultBefore := interruptedUnmergedRestage(t, alternate)
 			before := indexEntriesAt(t, repo, indexPath, "conflict.txt")
 			if len(before) != 3 {
