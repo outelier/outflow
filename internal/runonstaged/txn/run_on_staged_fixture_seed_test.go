@@ -92,7 +92,7 @@ func materializeFixtureSeed(seed *fixtureSeed) error {
 	if err != nil {
 		return err
 	}
-	_, writeErr := config.WriteString("\n[user]\n\tname = Outflow Test Fixture\n\temail = fixture@outflow.invalid\n[core]\n\tautocrlf = false\n\tlongpaths = true\n")
+	_, writeErr := config.WriteString("\n[user]\n\tname = Outflow Test Fixture\n\temail = fixture@outflow.invalid\n[core]\n\tautocrlf = false\n\tlongpaths = true\n[maintenance]\n\tauto = false\n[commit]\n\tgpgSign = false\n")
 	if err := errors.Join(writeErr, config.Close()); err != nil {
 		return err
 	}

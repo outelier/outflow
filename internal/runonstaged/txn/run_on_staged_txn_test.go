@@ -31,13 +31,15 @@ func testRepo(t *testing.T) (string, gitx.Repository) {
 		t.Fatal(err)
 	}
 	gitDir := filepath.Join(root, ".git")
-	// The fixture owns a fresh, ordinary repository. Set its known config in
-	// one write to avoid repeated Git process startup on Windows runners.
+	// The fixture owns a fresh, ordinary repository. Set its known config,
+	// including fixture-local automatic-maintenance and commit-signing
+	// overrides, in one write to avoid repeated Git process startup on Windows
+	// runners.
 	config, err := os.OpenFile(filepath.Join(gitDir, "config"), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, writeErr := config.WriteString("\n[user]\n\tname = Outflow Test Fixture\n\temail = fixture@outflow.invalid\n[core]\n\tautocrlf = false\n\tlongpaths = true\n")
+	_, writeErr := config.WriteString("\n[user]\n\tname = Outflow Test Fixture\n\temail = fixture@outflow.invalid\n[core]\n\tautocrlf = false\n\tlongpaths = true\n[maintenance]\n\tauto = false\n[commit]\n\tgpgSign = false\n")
 	if err := errors.Join(writeErr, config.Close()); err != nil {
 		t.Fatal(err)
 	}
