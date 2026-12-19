@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -92,27 +94,47 @@ func buildPostCommitFixture(t *testing.T, root string, repo gitx.Repository) pos
 	writeTestFile(t, root, postCommitPath, postCommitUnformatted)
 	writeTestFile(t, root, postCommitUnrelated, "staged b\n")
 	stage(t, repo, postCommitPath, postCommitUnrelated)
-	unformatted := indexOID(t, repo, postCommitPath)
-	if unformatted == "" {
+	indexOutput := runGit(t, repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", postCommitPath, postCommitUnrelated)
+	entries, err := parseIndexEntries(indexOutput)
+	if err != nil {
+		t.Fatalf("parse fixture index entries: %v", err)
+	}
+	staged := make(map[string]IndexEntry, len(entries))
+	for _, entry := range entries {
+		if entry.Stage != "0" || entry.Mode != "100644" {
+			t.Fatalf("fixture index entry %+v = mode %q stage %q, want mode 100644 stage 0", entry, entry.Mode, entry.Stage)
+		}
+		if _, duplicate := staged[entry.Path]; duplicate {
+			t.Fatalf("fixture has duplicate index entry for %q", entry.Path)
+		}
+		staged[entry.Path] = entry
+	}
+	unformattedEntry, ok := staged[postCommitPath]
+	if !ok || unformattedEntry.OID == "" {
 		t.Fatal("fixture did not stage the unformatted blob")
 	}
+	unrelated, ok := staged[postCommitUnrelated]
+	if !ok || unrelated.OID == "" {
+		t.Fatal("fixture did not stage the unrelated blob")
+	}
+	unformatted := unformattedEntry.OID
 
 	writeTestFile(t, root, postCommitPath, postCommitFormatted)
 	formatted := strings.TrimSpace(string(runGit(t, repo, "hash-object", "-w", "--", postCommitPath)))
 
-	// Build the path-limited commit from a private copy of the destination index
-	// so the real destination keeps the unformatted entry Git exports to
-	// post-commit.
-	tempIndex := filepath.Join(t.TempDir(), "commit-index")
+	// Build the path-limited tree directly from the two known staged entries so
+	// the destination index keeps the unformatted entry Git exports to
+	// post-commit and no private index is written.
 	data, err := os.ReadFile(repo.IndexPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(tempIndex, data, 0o600); err != nil {
-		t.Fatal(err)
+	mktreeInput := fmt.Sprintf("100644 blob %s\t%s\x00%s blob %s\t%s\x00",
+		formatted, postCommitPath, unrelated.Mode, unrelated.OID, postCommitUnrelated)
+	tree := strings.TrimSpace(string(runGitInput(t, repo, mktreeInput, "mktree", "-z")))
+	if err := validateIndexOID(tree); err != nil {
+		t.Fatalf("fixture mktree tree: %v", err)
 	}
-	runGitIndex(t, repo, tempIndex, "update-index", "--add", "--cacheinfo", "100644,"+formatted+","+postCommitPath)
-	tree := strings.TrimSpace(string(runGitIndex(t, repo, tempIndex, "write-tree")))
 	commit := strings.TrimSpace(string(runGit(t, repo, "commit-tree", "-p", parent, "-m", "path-limited", tree)))
 	runGit(t, repo, "update-ref", "refs/heads/"+branch, commit, parent)
 
@@ -180,6 +202,168 @@ func buildPostCommitFixture(t *testing.T, root string, repo gitx.Repository) pos
 		JournalPath: journalPath,
 		Dir:         dir,
 		Journal:     journal,
+	}
+}
+
+type postCommitTreeEntry struct {
+	mode, objectType, oid string
+}
+
+func postCommitTreeEntries(t *testing.T, fixture postCommitFixture) map[string]postCommitTreeEntry {
+	t.Helper()
+	output := runGit(t, fixture.Repo, "ls-tree", "-z", "--full-tree", fixture.Tree)
+	entries := make(map[string]postCommitTreeEntry)
+	for _, record := range bytes.Split(output, []byte{0}) {
+		if len(record) == 0 {
+			continue
+		}
+		meta, path, ok := bytes.Cut(record, []byte{'\t'})
+		if !ok {
+			t.Fatalf("malformed ls-tree record %q: missing path", record)
+		}
+		fields := strings.Fields(string(meta))
+		if len(fields) != 3 {
+			t.Fatalf("malformed ls-tree record %q: want mode, type, and object ID", record)
+		}
+		if _, duplicate := entries[string(path)]; duplicate {
+			t.Fatalf("duplicate ls-tree entry for %q", path)
+		}
+		entries[string(path)] = postCommitTreeEntry{mode: fields[0], objectType: fields[1], oid: fields[2]}
+	}
+	return entries
+}
+
+func postCommitObjectContents(t *testing.T, repo gitx.Repository, oids ...string) map[string]string {
+	t.Helper()
+	unique := make([]string, 0, len(oids))
+	seen := make(map[string]struct{}, len(oids))
+	for _, oid := range oids {
+		if _, ok := seen[oid]; ok {
+			continue
+		}
+		seen[oid] = struct{}{}
+		unique = append(unique, oid)
+	}
+	remaining := runGitInput(t, repo, strings.Join(unique, "\n")+"\n", "cat-file", "--batch")
+	contents := make(map[string]string, len(unique))
+	for _, want := range unique {
+		lineEnd := bytes.IndexByte(remaining, '\n')
+		if lineEnd < 0 {
+			t.Fatalf("cat-file response for %q is missing a header newline", want)
+		}
+		header := remaining[:lineEnd]
+		remaining = remaining[lineEnd+1:]
+		fields := strings.Fields(string(header))
+		if len(fields) != 3 || fields[0] != want || fields[1] != "blob" {
+			t.Fatalf("cat-file header for %q = %q, want a blob record", want, header)
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 {
+			t.Fatalf("cat-file size for %q = %q: %v", want, fields[2], err)
+		}
+		if size >= len(remaining) || remaining[size] != '\n' {
+			t.Fatalf("cat-file contents for %q lack a %d-byte payload and newline", want, size)
+		}
+		contents[want] = string(remaining[:size])
+		remaining = remaining[size+1:]
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("cat-file produced %d unexpected trailing bytes", len(remaining))
+	}
+	return contents
+}
+
+// TestPostCommitFixtureTreeMatchesPrivateIndexTree proves the fixture tree is
+// identical to the tree independently produced by the previous private-index
+// update-index/write-tree path, while the destination index keeps its staged
+// unformatted entry, bytes, backup, branch, and parent semantics. Linked
+// worktree coverage remains in TestPostCommitExportResolution; this differential
+// tree comparison intentionally exercises only the normal worktree to avoid
+// adding another full linked fixture and its Git startup cost.
+func TestPostCommitFixtureTreeMatchesPrivateIndexTree(t *testing.T) {
+	t.Parallel()
+	fixture := newPostCommitFixture(t)
+
+	destination := fileBytes(t, fixture.Destination)
+	backupPath := filepath.Join(fixture.Dir, "index.backup")
+	if backup := fileBytes(t, backupPath); !bytes.Equal(backup, destination) {
+		t.Fatal("destination index differs from the transaction backup")
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(backupPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("index backup mode = %#o, want 0600", info.Mode().Perm())
+		}
+	}
+
+	indexEntriesOutput := runGit(t, fixture.Repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", postCommitPath, postCommitUnrelated)
+	indexEntries, err := parseIndexEntries(indexEntriesOutput)
+	if err != nil {
+		t.Fatalf("parse destination index entries: %v", err)
+	}
+	staged := make(map[string]IndexEntry, len(indexEntries))
+	for _, entry := range indexEntries {
+		if _, duplicate := staged[entry.Path]; duplicate {
+			t.Fatalf("duplicate destination index entry for %q", entry.Path)
+		}
+		staged[entry.Path] = entry
+	}
+	indexA, ok := staged[postCommitPath]
+	if !ok || indexA.Mode != "100644" || indexA.Stage != "0" || indexA.OID != fixture.Unformatted {
+		t.Fatalf("destination a.txt entry = %+v, want mode 100644 stage 0 object %q", indexA, fixture.Unformatted)
+	}
+	indexB, ok := staged[postCommitUnrelated]
+	if !ok || indexB.Mode != "100644" || indexB.Stage != "0" || indexB.OID == "" {
+		t.Fatalf("destination b.txt entry = %+v, want mode 100644 stage 0 staged object", indexB)
+	}
+	unrelated := indexB.OID
+
+	privateIndex := filepath.Join(t.TempDir(), "private-index")
+	if err := os.WriteFile(privateIndex, destination, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitIndex(t, fixture.Repo, privateIndex, "update-index", "--add", "--cacheinfo", "100644,"+fixture.Formatted+","+postCommitPath)
+	wantTree := strings.TrimSpace(string(runGitIndex(t, fixture.Repo, privateIndex, "write-tree")))
+	if fixture.Tree != wantTree {
+		t.Fatalf("fixture tree = %q, want private-index tree %q", fixture.Tree, wantTree)
+	}
+	if got := fileBytes(t, fixture.Destination); !bytes.Equal(got, destination) {
+		t.Fatal("destination index changed while generating the independent private-index tree")
+	}
+	if fixture.Journal.CommitTree != fixture.Tree {
+		t.Fatalf("journal commit tree = %q, want fixture tree %q", fixture.Journal.CommitTree, fixture.Tree)
+	}
+
+	entries := postCommitTreeEntries(t, fixture)
+	if got := entries[postCommitPath]; got.mode != "100644" || got.objectType != "blob" || got.oid != fixture.Formatted {
+		t.Fatalf("tree a.txt entry = %+v, want mode 100644 blob %s", got, fixture.Formatted)
+	}
+	if got := entries[postCommitUnrelated]; got.mode != "100644" || got.objectType != "blob" || got.oid != unrelated {
+		t.Fatalf("tree b.txt entry = %+v, want mode 100644 blob %s", got, unrelated)
+	}
+	contents := postCommitObjectContents(t, fixture.Repo, fixture.Unformatted, unrelated, fixture.Formatted)
+	if got := contents[fixture.Unformatted]; got != postCommitUnformatted {
+		t.Fatalf("destination a.txt = %q, want %q", got, postCommitUnformatted)
+	}
+	if got := contents[unrelated]; got != "staged b\n" {
+		t.Fatalf("shared staged b.txt content = %q, want %q", got, "staged b\n")
+	}
+	if got := contents[entries[postCommitPath].oid]; got != postCommitFormatted {
+		t.Fatalf("tree a.txt content = %q, want %q", got, postCommitFormatted)
+	}
+	if got := contents[entries[postCommitUnrelated].oid]; got != "staged b\n" {
+		t.Fatalf("tree b.txt content = %q, want %q", got, "staged b\n")
+	}
+
+	headAndParent := strings.Split(strings.TrimSpace(string(runGit(t, fixture.Repo, "show", "-s", "--format=%H%n%P", "HEAD"))), "\n")
+	if len(headAndParent) != 2 || headAndParent[0] != fixture.Commit || headAndParent[1] != fixture.ParentHead {
+		t.Fatalf("HEAD and parent = %q, want commit %q and parent %q", headAndParent, fixture.Commit, fixture.ParentHead)
+	}
+	if branch := strings.TrimSpace(string(runGit(t, fixture.Repo, "symbolic-ref", "--quiet", "--short", "HEAD"))); branch != fixture.Branch {
+		t.Fatalf("branch = %q, want %q", branch, fixture.Branch)
 	}
 }
 

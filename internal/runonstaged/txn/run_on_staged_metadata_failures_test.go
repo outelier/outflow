@@ -6,6 +6,7 @@ package txn
 // that belongs to a live transaction.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,21 +22,65 @@ import (
 	"github.com/outelier/core/gitx"
 )
 
-// runGitInput runs one Git command with explicit stdin for index-info fixtures.
-// It uses the same explicit Git environment as gitx.Repository.Run.
-func runGitInput(t *testing.T, repo gitx.Repository, input string, argv ...string) {
+// runGitInput runs one Git command with explicit stdin for index-info and
+// mktree fixtures and returns its stdout. It mirrors gitx.Repository.Run by
+// inheriting the ambient environment without GIT_COMMON_DIR or
+// GIT_OBJECT_DIRECTORY and overlaying the explicit repository variables. Linked
+// worktrees resolve their common directory from the linked Git directory's own
+// commondir file without inheriting ambient foreign object locations.
+func runGitInput(t *testing.T, repo gitx.Repository, input string, argv ...string) []byte {
 	t.Helper()
 	args := append([]string{"--no-optional-locks", "-C", repo.Root}, argv...)
-	command := exec.Command("git", args...)
-	command.Env = []string{
-		"GIT_DIR=" + repo.GitDir,
-		"GIT_WORK_TREE=" + repo.Root,
-		"GIT_INDEX_FILE=" + repo.IndexPath,
-		"GIT_TERMINAL_PROMPT=0",
+	command := exec.CommandContext(t.Context(), "git", args...)
+	env := withoutEnv(os.Environ(), "GIT_COMMON_DIR")
+	env = withoutEnv(env, "GIT_OBJECT_DIRECTORY")
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_TERMINAL_PROMPT"} {
+		env = withoutEnv(env, key)
 	}
+	command.Env = append(env,
+		"GIT_DIR="+repo.GitDir,
+		"GIT_WORK_TREE="+repo.Root,
+		"GIT_INDEX_FILE="+repo.IndexPath,
+		"GIT_TERMINAL_PROMPT=0",
+	)
 	command.Stdin = strings.NewReader(input)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("git %v: %v: %s", argv, err, output)
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		t.Fatalf("git %v: %v: stderr=%s stdout=%s", argv, err, stderr.Bytes(), stdout.Bytes())
+	}
+	return stdout.Bytes()
+}
+
+func TestRunGitInputIsolatesAmbientGitDirectories(t *testing.T) {
+	root, repo := testRepo(t)
+	foreignCommon := filepath.Join(t.TempDir(), "foreign-common")
+	foreignObjects := filepath.Join(t.TempDir(), "foreign-objects")
+	for _, dir := range []string{foreignCommon, foreignObjects} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GIT_COMMON_DIR", foreignCommon)
+	t.Setenv("GIT_OBJECT_DIRECTORY", foreignObjects)
+
+	writeTestFile(t, root, "polluted.txt", "polluted ambient\n")
+	oid := strings.TrimSpace(string(runGitInput(t, repo, "", "hash-object", "-w", "--", "polluted.txt")))
+	if err := validateIndexOID(oid); err != nil {
+		t.Fatalf("hash-object OID %q: %v", oid, err)
+	}
+	if got := strings.TrimSpace(string(runGit(t, repo, "cat-file", "-t", oid))); got != "blob" {
+		t.Fatalf("repository object type = %q, want blob written through the isolated repository", got)
+	}
+	for name, dir := range map[string]string{"foreign common dir": foreignCommon, "foreign object dir": foreignObjects} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("%s was written: %v", name, entries)
+		}
 	}
 }
 
