@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -363,6 +364,8 @@ type abortEvidence struct {
 	a, b                   string
 }
 
+const abortIndexObstructionBytes = "Git owns this"
+
 func captureAbortEvidence(t *testing.T, snap abortSnapshot) abortEvidence {
 	t.Helper()
 	return abortEvidence{
@@ -372,6 +375,30 @@ func captureAbortEvidence(t *testing.T, snap abortSnapshot) abortEvidence {
 		a:       readTestFile(t, snap.tx.Root, "a.txt"),
 		b:       readTestFile(t, snap.tx.Root, "b.txt"),
 	}
+}
+
+func createAbortIndexObstruction(t *testing.T, snap abortSnapshot) string {
+	t.Helper()
+	path := snap.tx.IndexPath + ".lock"
+	requireAbortMissing(t, path)
+	t.Cleanup(func() {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("remove test-owned index obstruction %q: %v", path, err)
+		}
+	})
+	if err := os.WriteFile(path, []byte(abortIndexObstructionBytes), 0o600); err != nil {
+		t.Fatalf("create test-owned index obstruction %q: %v", path, err)
+	}
+	return path
+}
+
+func removeAbortIndexObstruction(t *testing.T, path string) {
+	t.Helper()
+	requireAbortEqual(t, "test-owned obstruction bytes", string(fileBytes(t, path)), abortIndexObstructionBytes)
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove test-owned index obstruction %q: %v", path, err)
+	}
+	requireAbortMissing(t, path)
 }
 
 func requireAbortEvidencePreserved(t *testing.T, label string, snap abortSnapshot, before abortEvidence) {
@@ -394,7 +421,9 @@ func abortNormalizedError(root string, err error) string {
 	if err == nil {
 		return ""
 	}
-	return strings.ReplaceAll(err.Error(), root, "<ROOT>")
+	normalized := strings.ReplaceAll(err.Error(), root, "<ROOT>")
+	quoted := strconv.Quote(root)
+	return strings.ReplaceAll(normalized, quoted[1:len(quoted)-1], "<ROOT>")
 }
 
 func abortNormalizedResult(t *testing.T, root string, result RecoveryResult) RecoveryResult {
@@ -455,9 +484,11 @@ func requireAbortRefusalEquivalent(t *testing.T, full, fast abortSnapshot) {
 		snap  abortSnapshot
 	}{{"full", full}, {"fast", fast}}
 	before := make([]abortEvidence, len(items))
+	obstructions := make([]string, len(items))
 	for index, item := range items {
-		writeTestFile(t, item.snap.tx.Root, "b.txt", "foreign user edit\n")
+		obstructions[index] = createAbortIndexObstruction(t, item.snap)
 		before[index] = captureAbortEvidence(t, item.snap)
+		requireAbortEqual(t, item.label+" obstruction bytes", string(fileBytes(t, obstructions[index])), abortIndexObstructionBytes)
 	}
 	for _, dryRun := range []bool{true, false} {
 		var errors [2]string
@@ -467,14 +498,23 @@ func requireAbortRefusalEquivalent(t *testing.T, full, fast abortSnapshot) {
 			label := item.label + " refusal " + mode
 			activateAbortEnv(t, label, item.snap)
 			result, err := Recover(t.Context(), item.snap.repo, dryRun)
-			requireRecovery(t, err, "neither the original nor the verified")
+			requireRecovery(t, err, "cannot prove Git discarded its temporary commit index")
+			if !strings.Contains(err.Error(), filepath.Base(obstructions[index])) {
+				t.Fatalf("%s: refusal error %v does not name obstruction %q", label, err, filepath.Base(obstructions[index]))
+			}
 			requireAbortEqual(t, label+" state", result.State, "required")
 			requireAbortEvidencePreserved(t, label, item.snap, before[index])
+			requireAbortEqual(t, label+" obstruction bytes", string(fileBytes(t, obstructions[index])), abortIndexObstructionBytes)
 			errors[index] = abortNormalizedError(item.snap.repo.Root, err)
 			results[index] = abortNormalizedResult(t, item.snap.repo.Root, result)
 		}
 		requireAbortEqual(t, "refusal errors", errors[1], errors[0])
 		requireAbortEqual(t, "refusal results", results[1], results[0])
+	}
+	for index, item := range items {
+		label := item.label + " obstruction cleanup"
+		removeAbortIndexObstruction(t, obstructions[index])
+		requireAbortEvidencePreserved(t, label, item.snap, before[index])
 	}
 }
 
@@ -488,13 +528,13 @@ func TestAbortFixtureInventoryKeysNormalizeWindowsSeparators(t *testing.T) {
 }
 
 // TestVerifiedFastAbortFixtureMatchesFullLifecycle is the permanent
-// differential regression for the fast aborted-commit fixture. It builds
-// independent full and fast fixtures, compares all recovery-relevant durable
-// state, and proves matching refusal and dry/real recovery outcomes.
+// differential regression for the fast aborted-commit fixture. It builds one
+// independent full/fast pair, compares all recovery-relevant durable state,
+// proves matching refusal under a test-owned lock obstruction, removes only that
+// obstruction, and proves matching dry/real recovery outcomes on the same pair.
 func TestVerifiedFastAbortFixtureMatchesFullLifecycle(t *testing.T) {
 	full, fast := buildAbortSnapshot(t, false), buildAbortSnapshot(t, true)
 	requireAbortFixtureEquivalent(t, full, fast)
+	requireAbortRefusalEquivalent(t, full, fast)
 	requireAbortRecoveryOutcomes(t, full, fast)
-	refusalFull, refusalFast := buildAbortSnapshot(t, false), buildAbortSnapshot(t, true)
-	requireAbortRefusalEquivalent(t, refusalFull, refusalFast)
 }
