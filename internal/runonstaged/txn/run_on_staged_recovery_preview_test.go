@@ -101,7 +101,7 @@ func TestRecoverDryRunDoesNotCreateMissingPrivateObjectDirectory(t *testing.T) {
 func TestRecoverAbortedCommitDryRunDoesNotCreateMissingPrivateObjectDirectory(t *testing.T) {
 	// The fixture calls t.Setenv, which cannot run in parallel tests or tests
 	// with parallel ancestors, so this test stays sequential.
-	repo, tx, _ := verifiedAbortFixture(t)
+	repo, tx, _ := verifiedFastAbortFixture(t)
 	if err := os.RemoveAll(tx.objectsDir()); err != nil {
 		t.Fatal(err)
 	}

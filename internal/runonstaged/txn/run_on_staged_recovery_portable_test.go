@@ -67,7 +67,7 @@ func TestRestoreWithJournalReportsFinalPersistenceFailure(t *testing.T) {
 // while the durable awaiting-post-commit journal, index, backup, and restored
 // worktree all survive.
 func TestRecoverAbortedCommitReportsFinalPersistenceFailure(t *testing.T) {
-	repo, tx, journal := verifiedAbortFixture(t)
+	repo, tx, journal := verifiedFastAbortFixture(t)
 	journalBefore := fileBytes(t, tx.journalPath)
 	indexBefore := fileBytes(t, repo.IndexPath)
 	sealJournalPublication(t, tx.journalPath, 3)

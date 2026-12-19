@@ -28,7 +28,7 @@ func verifiedAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal)
 	return verifiedAbortFixtureWithEnv(t, t.Setenv)
 }
 
-func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (gitx.Repository, *Transaction, Journal) {
+func prepareVerifiedAbortFixture(t *testing.T, setenv func(string, string)) (string, gitx.Repository, *Transaction, []string, string) {
 	t.Helper()
 	root, repo := seedRepository(t, seedCommittedBase)
 	paths := []string{"a.txt", "b.txt"}
@@ -55,6 +55,12 @@ func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (git
 	if len(tx.partials) != 0 {
 		t.Fatalf("fixture prepared %d partial paths, want none", len(tx.partials))
 	}
+	return root, repo, tx, paths, temp
+}
+
+func buildVerifiedAbortFixture(t *testing.T, setenv func(string, string)) (gitx.Repository, *Transaction, string, Journal) {
+	t.Helper()
+	root, repo, tx, paths, temp := prepareVerifiedAbortFixture(t, setenv)
 	if err := tx.StartTasks(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -72,11 +78,82 @@ func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (git
 			t.Fatal(err)
 		}
 	}
+	return repo, tx, temp, mustReadJournal(t, tx.journalPath)
+}
+
+// buildVerifiedFastAbortFixture builds the same durable verified abort state as
+// buildVerifiedAbortFixture without running the intermediate lifecycle steps.
+// It retains Begin and Prepare (including the real index backup and original
+// private objects), builds the verified checkpoint with real Git and the
+// existing transaction helpers, and performs the real awaitPostCommit handoff.
+func buildVerifiedFastAbortFixture(t *testing.T, setenv func(string, string)) (gitx.Repository, *Transaction, string, Journal) {
+	t.Helper()
+	root, repo, tx, paths, temp := prepareVerifiedAbortFixture(t, setenv)
+	for _, path := range paths {
+		writeTestFile(t, root, path, "formatted\n")
+	}
+	ctx := t.Context()
+	snapshot, err := tx.snapshotWorktree(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.addPaths(ctx, paths); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := tx.matchedIndexEntries(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(paths) {
+		t.Fatalf("fast fixture staged %d matched entries, want %d", len(entries), len(paths))
+	}
+	indexHash, err := hashFile(tx.IndexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified := cloneCheckpoint(tx.Original)
+	verified.Worktree = snapshot.Worktree
+	verified.Modes = snapshot.Modes
+	verified.Perms = snapshot.Perms
+	verified.IndexSHA256 = indexHash
+	verified.OIDs = make(map[string]string, len(entries))
+	for path, entry := range entries {
+		verified.OIDs[path] = entry.OID
+	}
+	verified.IndexModes = indexModes(entries)
+	tx.Intended = cloneCheckpoint(verified)
+	tx.Verified = verified
+	if err := tx.awaitPostCommit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return repo, tx, temp, mustReadJournal(t, tx.journalPath)
+}
+
+func finishVerifiedAbortFixture(t *testing.T, setenv func(string, string), repo gitx.Repository, tx *Transaction, temp string) {
+	t.Helper()
 	applyVerifiedAbortFinalEnv(setenv, repo.IndexPath)
 	if err := os.Remove(temp); err != nil {
 		t.Fatal(err)
 	}
-	return repo, tx, mustReadJournal(t, tx.journalPath)
+}
+
+func verifiedAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (gitx.Repository, *Transaction, Journal) {
+	t.Helper()
+	repo, tx, temp, journal := buildVerifiedAbortFixture(t, setenv)
+	finishVerifiedAbortFixture(t, setenv, repo, tx, temp)
+	return repo, tx, journal
+}
+
+func verifiedFastAbortFixture(t *testing.T) (gitx.Repository, *Transaction, Journal) {
+	t.Helper()
+	return verifiedFastAbortFixtureWithEnv(t, t.Setenv)
+}
+
+func verifiedFastAbortFixtureWithEnv(t *testing.T, setenv func(string, string)) (gitx.Repository, *Transaction, Journal) {
+	t.Helper()
+	repo, tx, temp, journal := buildVerifiedFastAbortFixture(t, setenv)
+	finishVerifiedAbortFixture(t, setenv, repo, tx, temp)
+	return repo, tx, journal
 }
 
 // newSharedAbortRecoveryBaseline builds the parent-owned real-Git baseline for
@@ -111,7 +188,7 @@ func newSharedAbortRecoveryBaseline(t *testing.T) *sharedRecoveryBaseline {
 			}
 		}
 	}()
-	repo, tx, _ := verifiedAbortFixtureWithEnv(t, func(name, value string) {
+	repo, tx, _ := verifiedFastAbortFixtureWithEnv(t, func(name, value string) {
 		if err := os.Setenv(name, value); err != nil {
 			t.Fatalf("set %s for shared abort baseline: %v", name, err)
 		}
@@ -196,10 +273,10 @@ func runAbortRefusalCase(t *testing.T, name, root string, repo gitx.Repository, 
 	}
 }
 
-// runSharedAbortRefusalSubtest reapplies the environment that
-// verifiedAbortFixture leaves active for the rest of a fresh subtest:
-// GIT_INDEX_FILE is the repository index and OUTFLOW_INTERNAL_PRE_COMMIT is
-// empty. t.Setenv restores any ambient values when the subtest completes.
+// runSharedAbortRefusalSubtest reapplies the environment that the verified
+// abort fixture leaves active for the rest of a fresh subtest: GIT_INDEX_FILE
+// is the repository index and OUTFLOW_INTERNAL_PRE_COMMIT is empty. t.Setenv
+// restores any ambient values when the subtest completes.
 func runSharedAbortRefusalSubtest(t *testing.T, name string, baseline *sharedRecoveryBaseline) {
 	t.Helper()
 	applyVerifiedAbortFinalEnv(t.Setenv, baseline.repo.IndexPath)
@@ -243,7 +320,7 @@ func TestRecoverAbortedCommitRefusesUnprovenState(t *testing.T) {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {
-			repo, tx, j := verifiedAbortFixture(t)
+			repo, tx, j := verifiedFastAbortFixture(t)
 			runAbortRefusalCase(t, name, tx.Root, repo, tx, j, nil)
 		})
 	}
@@ -327,7 +404,7 @@ func runAbortRestoreFailureCase(t *testing.T, name string, repo gitx.Repository,
 }
 
 // runSharedAbortRestoreFailureSubtest re-applies the environment the fresh
-// verifiedAbortFixture leaves active for the rest of a subtest: GIT_INDEX_FILE
+// verified abort fixture leaves active for the rest of a subtest: GIT_INDEX_FILE
 // names the repository index and OUTFLOW_INTERNAL_PRE_COMMIT is empty. t.Setenv
 // restores any ambient values when the subtest completes.
 func runSharedAbortRestoreFailureSubtest(t *testing.T, name string, baseline *sharedRecoveryBaseline) {
@@ -368,7 +445,7 @@ func TestRecoverAbortedCommitRetainsEvidenceOnRestoreFailures(t *testing.T) {
 			continue
 		}
 		t.Run(tc.name, func(t *testing.T) {
-			repo, tx, _ := verifiedAbortFixture(t)
+			repo, tx, _ := verifiedFastAbortFixture(t)
 			runAbortRestoreFailureCase(t, tc.name, repo, tx)
 		})
 	}
