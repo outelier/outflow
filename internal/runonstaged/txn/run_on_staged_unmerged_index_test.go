@@ -57,32 +57,32 @@ func stagedUnmergedFixture(t *testing.T, alternate bool) (string, gitx.Repositor
 	writeTestFile(t, root, "conflict.txt", "base\n")
 	stage(t, repo, "a.txt", "conflict.txt")
 	runGit(t, repo, "commit", "-m", "base")
-	branch := strings.TrimSpace(string(runGit(t, repo, "branch", "--show-current")))
 	runGit(t, repo, "checkout", "-b", "other")
 	writeTestFile(t, root, "conflict.txt", "other\n")
-	stage(t, repo, "conflict.txt")
-	runGit(t, repo, "commit", "-m", "other")
-	runGit(t, repo, "checkout", branch)
+	// conflict.txt is the only modified tracked path, so -a stages exactly it.
+	runGit(t, repo, "commit", "-a", "-m", "other")
+	// The fixture has only its initial branch before creating other, so - returns to it.
+	runGit(t, repo, "checkout", "-")
 	writeTestFile(t, root, "conflict.txt", "current\n")
-	stage(t, repo, "conflict.txt")
-	runGit(t, repo, "commit", "-m", "current")
+	runGit(t, repo, "commit", "-a", "-m", "current")
 	if _, err := repo.Run(context.Background(), "merge", "other"); err == nil {
 		t.Fatal("merge did not leave the fixture unmerged")
+	}
+	if !alternate {
+		// Callers read and assert the three conflict stages from the effective index.
+		writeTestFile(t, root, "a.txt", "matched\n")
+		stage(t, repo, "a.txt")
+		return root, repo, repo.IndexPath
 	}
 	conflict := indexEntriesAt(t, repo, repo.IndexPath, "conflict.txt")
 	if len(conflict) != 3 {
 		t.Fatalf("merge left %d conflict entries, want 3: %+v", len(conflict), conflict)
 	}
-	if !alternate {
-		writeTestFile(t, root, "a.txt", "matched\n")
-		stage(t, repo, "a.txt")
-		return root, repo, repo.IndexPath
-	}
 	alternateIndex := filepath.Join(repo.GitDir, "alt-index")
-	runGitIndex(t, repo, alternateIndex, "read-tree", "HEAD")
-	headConflict := strings.TrimSpace(string(runGitIndex(t, repo, alternateIndex, "rev-parse", ":conflict.txt")))
 	var input strings.Builder
-	fmt.Fprintf(&input, "0 %s\tconflict.txt\n", headConflict)
+	// A mode-0 line removes any stage-0 entry first; its object ID only needs to
+	// be well formed, so reuse the stage-1 object already read from the conflict.
+	fmt.Fprintf(&input, "0 %s\tconflict.txt\n", conflict[0].OID)
 	for _, entry := range conflict {
 		fmt.Fprintf(&input, "%s %s %s\tconflict.txt\n", entry.Mode, entry.OID, entry.Stage)
 	}
@@ -152,7 +152,6 @@ func preparedSoleStageTransaction(t *testing.T, alternate bool) (gitx.Repository
 	indexPath := repo.IndexPath
 	if alternate {
 		indexPath = filepath.Join(repo.GitDir, "alt-index")
-		runGitIndex(t, repo, indexPath, "read-tree", "HEAD")
 	}
 	runGitIndexInput(t, repo, indexPath, input, "update-index", "--index-info")
 	writeTestFile(t, root, "a.txt", "matched\n")
