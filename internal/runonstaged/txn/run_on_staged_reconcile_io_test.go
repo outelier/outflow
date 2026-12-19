@@ -24,17 +24,28 @@ func zeroOID() string {
 	return strings.Repeat("0", 40)
 }
 
-// startReconcileTransaction begins a transaction on a disposable fixture and
-// guarantees its lease is released when the test ends.
+// startReconcileTransaction returns the minimal transaction fixture the
+// reconcile unit tests consume: a fresh real-Git repository and an isolated
+// transaction-private directory. These callers only exercise lower-level
+// reconcile helpers, so they do not admit a transaction, acquire its lease, or
+// write a journal or index backup.
 func startReconcileTransaction(t *testing.T, id string) (*Transaction, string) {
 	t.Helper()
-	root, repo := testRepo(t)
-	txn, err := Begin(context.Background(), repo, id)
-	if err != nil {
+	if err := validateID(id); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = txn.Close() })
-	return txn, root
+	root, repo := testRepo(t)
+	dir := filepath.Join(repo.GitDir, ".outflow", "run-on-staged", "txn", id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &Transaction{
+		ID:        id,
+		Repo:      &repo,
+		Dir:       dir,
+		Root:      repo.Root,
+		IndexPath: filepath.Clean(EffectiveIndexPath(repo)),
+	}, root
 }
 
 func TestPrivateGitRejectsObstructedObjectDirectoryAndCancellation(t *testing.T) {
