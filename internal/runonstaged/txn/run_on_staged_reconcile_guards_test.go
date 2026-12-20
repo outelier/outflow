@@ -37,6 +37,7 @@ const (
 	fakeGitChmodEnv      = "OUTFLOW_FAKE_GIT_CHMOD"
 	fakeGitChmodPathEnv  = "OUTFLOW_FAKE_GIT_CHMOD_PATH"
 	fakeGitPathOutputEnv = "OUTFLOW_FAKE_GIT_PATH_OUTPUT"
+	fakeGitPathBaseEnv   = "OUTFLOW_FAKE_GIT_PATH_BASE"
 	fakeGitExitEnv       = "OUTFLOW_FAKE_GIT_EXIT"
 	fakeGitOriginalPath  = "OUTFLOW_FAKE_GIT_ORIGINAL_PATH"
 	fakeGitSealFileEnv   = "OUTFLOW_FAKE_GIT_SEAL_FILE"
@@ -238,6 +239,25 @@ func runFakeGit(args []string) int {
 		return fakeGitOutput("maybe\n")
 	case "path":
 		return fakeGitOutput(os.Getenv(fakeGitPathOutputEnv) + "\n")
+	case "path-per-argument":
+		// Emit one renamed absolute path per --git-path argument so a batched
+		// reply and its individual replies are byte-identical while triggering
+		// the non-direct canonical-basename fallback on every host.
+		base := os.Getenv(fakeGitPathBaseEnv)
+		var output strings.Builder
+		for index := 0; index+1 < len(args); index++ {
+			if args[index] != "--git-path" {
+				continue
+			}
+			output.WriteString(filepath.Join(base, "renamed-"+args[index+1]))
+			output.WriteByte('\n')
+			index++
+		}
+		if output.Len() == 0 {
+			fmt.Fprintln(os.Stderr, "fake git path-per-argument: no --git-path arguments")
+			return 1
+		}
+		return fakeGitOutput(output.String())
 	case "verbatim":
 		return fakeGitOutput(os.Getenv(fakeGitPathOutputEnv))
 	case "exit":
@@ -369,6 +389,7 @@ func fixtureEnvKey(key string) bool {
 		fakeGitChmodEnv,
 		fakeGitChmodPathEnv,
 		fakeGitPathOutputEnv,
+		fakeGitPathBaseEnv,
 		fakeGitExitEnv,
 		fakeGitOriginalPath,
 		fakeGitSealFileEnv,

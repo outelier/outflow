@@ -161,6 +161,38 @@ func TestMergeMetadataUsesSingleBatchGitPathCommand(t *testing.T) {
 	}
 }
 
+func TestMergeMetadataFallsBackToByteMatchedIndividualPaths(t *testing.T) {
+	ctx := context.Background()
+	root, repo := testRepo(t)
+	writeTestFile(t, root, "a.txt", "a\n")
+	stage(t, repo, "a.txt")
+
+	targets := filepath.Join(t.TempDir(), "canonical-targets")
+	if err := os.MkdirAll(targets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	expected := make(map[string]string, len(mergeMetadataTestNames))
+	for _, name := range mergeMetadataTestNames {
+		path := filepath.Join(targets, "renamed-"+name)
+		if err := os.WriteFile(path, []byte("canonical "+name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		expected[name] = fileSHA(t, path)
+	}
+	installFakeGit(t, "path-per-argument", fakeGitPath("MERGE_"), map[string]string{
+		fakeGitPathBaseEnv: targets,
+	})
+
+	tx, err := Begin(ctx, repo, "merge-canonical-fallback")
+	if err != nil {
+		t.Fatalf("Begin = %v, want success for byte-matched individual fallback", err)
+	}
+	t.Cleanup(func() { _ = tx.Close() })
+	if !reflect.DeepEqual(tx.Original.Merge, expected) {
+		t.Fatalf("merge checkpoint = %#v, want %#v", tx.Original.Merge, expected)
+	}
+}
+
 func TestMergeMetadataHashesAllFilesAndDetectsDrift(t *testing.T) {
 	ctx := context.Background()
 	for _, drifted := range mergeMetadataTestNames {
@@ -266,7 +298,6 @@ func TestMergeMetadataAcceptsCanonicalSymlinkTargets(t *testing.T) {
 				if name == "MERGE_HEAD" {
 					target = tc.target(root, repo)
 					content = "symlink head\n"
-					canonicalHead = target
 				}
 				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 					t.Fatal(err)
@@ -275,6 +306,12 @@ func TestMergeMetadataAcceptsCanonicalSymlinkTargets(t *testing.T) {
 					t.Fatal(err)
 				}
 				if name == "MERGE_HEAD" {
+					resolved, err := filepath.EvalSymlinks(target)
+					if err != nil {
+						t.Fatal(err)
+					}
+					target = resolved
+					canonicalHead = target
 					if err := os.Symlink(target, filepath.Join(repo.GitDir, name)); err != nil {
 						t.Fatal(err)
 					}
