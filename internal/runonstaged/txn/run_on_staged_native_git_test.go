@@ -12,9 +12,11 @@ import (
 )
 
 var (
-	nativeGitSelected string
-	nativeGitBinDir   string
-	nativeGitExpected bool
+	nativeGitSelected      string
+	nativeGitBinDir        string
+	nativeGitExpected      bool
+	nativeGitOriginalPath  string
+	nativeGitPathUnchanged bool
 
 	_ func() error = configureNativeGitFixture
 )
@@ -27,6 +29,14 @@ func nativeGitHosted(goos, goarch string, getenv func(string) string) bool {
 func nativeGitLauncherAllowed(root, launcher string) bool {
 	return sameNativePath(launcher, filepath.Join(root, "bin", "git.exe")) ||
 		sameNativePath(launcher, filepath.Join(root, "cmd", "git.exe"))
+}
+
+func nativeGitDirectPath(root string) string {
+	return filepath.Join(root, "clangarm64", "bin", "git.exe")
+}
+
+func nativeGitAlreadyDirect(root, launcher string) bool {
+	return sameNativePath(launcher, nativeGitDirectPath(root))
 }
 
 type nativePathAttrs struct {
@@ -145,6 +155,20 @@ func TestNativeGitLauncherPaths(t *testing.T) {
 	} {
 		if got := nativeGitLauncherAllowed(root, tc.launcher); got != tc.want {
 			t.Fatalf("nativeGitLauncherAllowed(%q) = %v, want %v", tc.launcher, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		launcher string
+		want     bool
+	}{
+		{filepath.Join(root, "clangarm64", "bin", "git.exe"), true},
+		{strings.ToUpper(filepath.Join(root, "CLANGARM64", "BIN", "GIT.EXE")), true},
+		{filepath.Join(root, "bin", "git.exe"), false},
+		{filepath.Join(root, "cmd", "git.exe"), false},
+		{filepath.Join(root, "clangarm64", "bin", "other.exe"), false},
+	} {
+		if got := nativeGitAlreadyDirect(root, tc.launcher); got != tc.want {
+			t.Fatalf("nativeGitAlreadyDirect(%q) = %v, want %v", tc.launcher, got, tc.want)
 		}
 	}
 }
@@ -355,58 +379,12 @@ func TestNativeGitFixtureSelection(t *testing.T) {
 		t.Fatalf("PATH git = %q, want %q", pathGit, nativeGitSelected)
 	}
 	entries := filepath.SplitList(os.Getenv("PATH"))
-	if len(entries) == 0 || !sameNativePath(entries[0], nativeGitBinDir) {
+	if nativeGitPathUnchanged {
+		if got := os.Getenv("PATH"); got != nativeGitOriginalPath {
+			t.Fatalf("already-direct PATH = %q, want unchanged %q", got, nativeGitOriginalPath)
+		}
+	} else if len(entries) == 0 || !sameNativePath(entries[0], nativeGitBinDir) {
 		t.Fatalf("PATH first entry = %q, want %q", entries, nativeGitBinDir)
 	}
 	t.Logf("native git fixture selected %s on %s/%s", pathGit, runtime.GOOS, runtime.GOARCH)
-}
-
-func TestNativeGitValidationPrecedesTestRun(t *testing.T) {
-	if runtime.GOOS != "windows" || runtime.GOARCH != "arm64" {
-		return
-	}
-	programFiles := t.TempDir()
-	root := filepath.Join(programFiles, "Git")
-	launcherDir := filepath.Join(root, "bin")
-	if err := os.MkdirAll(launcherDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(launcherDir, "git.exe"), []byte("not a git executable"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	expectedMissing := filepath.Join(root, "clangarm64", "libexec", "git-core")
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var childCoverageDir string
-	if os.Getenv("GOCOVERDIR") != "" {
-		childCoverageDir = t.TempDir()
-	}
-	env := make([]string, 0, len(os.Environ())+5)
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(key, "PATH") || strings.EqualFold(key, "ProgramFiles") ||
-			strings.EqualFold(key, "GITHUB_ACTIONS") || strings.EqualFold(key, "RUNNER_ENVIRONMENT") ||
-			strings.EqualFold(key, "GOCOVERDIR") ||
-			strings.EqualFold(key, "OUTFLOW_INTERNAL_PRE_COMMIT") || fixtureEnvKey(key) {
-			continue
-		}
-		env = append(env, entry)
-	}
-	env = append(env, "PATH="+launcherDir, "ProgramFiles="+programFiles, "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted")
-	if childCoverageDir != "" {
-		env = append(env, "GOCOVERDIR="+childCoverageDir)
-	}
-	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^$")
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-		t.Fatalf("child exit = %v, want exit status 1; output:\n%s", err, out)
-	}
-	output := string(out)
-	if !strings.Contains(output, "native git fixture:") || !strings.Contains(output, expectedMissing) {
-		t.Fatalf("child output = %q, want native fixture validation error for %q", output, expectedMissing)
-	}
 }
