@@ -94,11 +94,16 @@ type Journal struct {
 	Partials        []PartialRecord `json:"partials,omitempty"`
 }
 
-// gitPath resolves a Git metadata path to an absolute path. Repository.Run
+// gitPathOutput runs one raw single-path Git metadata resolution. Repository.Run
 // keeps the explicit Git environment, so this honors linked worktrees and
 // GIT_DIR/GIT_WORK_TREE without guessing a directory shape.
+func gitPathOutput(ctx context.Context, repo gitx.Repository, name string) ([]byte, error) {
+	return repo.Run(ctx, "rev-parse", "--path-format=absolute", "--git-path", name)
+}
+
+// gitPath resolves a Git metadata path to an absolute path.
 func gitPath(ctx context.Context, repo gitx.Repository, name string) (string, error) {
-	output, err := repo.Run(ctx, "rev-parse", "--path-format=absolute", "--git-path", name)
+	output, err := gitPathOutput(ctx, repo, name)
 	if err != nil {
 		return "", err
 	}
@@ -110,6 +115,49 @@ func gitPath(ctx context.Context, repo gitx.Repository, name string) (string, er
 // still refuses empty or relative output before it can become a write target.
 func cleanAbsoluteGitPath(output []byte, subject string) (string, error) {
 	return cleanGitPathLine(string(output), subject, runtime.GOOS)
+}
+
+// parseMergePaths parses one batched `git rev-parse --git-path` reply. A direct
+// reply ends in LF and has exactly one LF delimiter per path. More delimiters
+// are ambiguous: they may be valid Unix paths containing LF or a malformed
+// reply, so the caller resolves each path separately and verifies exact raw
+// bytes. Exactly-three-LF replies whose absolute paths have an unexpected
+// basename or different canonical parents are also routed through that byte
+// check because Git canonicalizes final-component symlinks and a legitimate
+// target can change either property. Missing final LF, fewer paths, and
+// relative paths remain malformed. A fully valid-looking fabricated reply is
+// inherently indistinguishable from a real one.
+func parseMergePaths(output []byte, names []string, goos string) ([]string, bool, error) {
+	text := string(output)
+	if len(text) == 0 || text[len(text)-1] != '\n' {
+		return nil, false, fmt.Errorf("malformed rev-parse --git-path output: missing final newline")
+	}
+	delimiters := strings.Count(text, "\n")
+	if delimiters < len(names) {
+		return nil, false, fmt.Errorf("malformed rev-parse --git-path output: got %d paths, want %d", delimiters, len(names))
+	}
+	if delimiters > len(names) {
+		return nil, false, nil
+	}
+	lines := strings.Split(text[:len(text)-1], "\n")
+	paths := make([]string, len(names))
+	for index, line := range lines {
+		path, err := cleanGitPathLine(line+"\n", fmt.Sprintf("path for %q", names[index]), goos)
+		if err != nil {
+			return nil, false, err
+		}
+		paths[index] = path
+	}
+	parent := filepath.Dir(paths[0])
+	for index, path := range paths {
+		if filepath.Base(path) != names[index] {
+			return nil, false, nil
+		}
+		if index > 0 && filepath.Dir(path) != parent {
+			return nil, false, nil
+		}
+	}
+	return paths, true, nil
 }
 
 // cleanGitPathLine applies the platform line-terminator rule to one Git path

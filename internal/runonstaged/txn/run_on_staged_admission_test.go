@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -280,8 +281,35 @@ func TestTransactionMetadataLocations(t *testing.T) {
 		}
 		writeTestFile(t, linkedRoot, "a.txt", "linked\n")
 		stage(t, linkedRepo, "a.txt")
+		writeMergeMetadataContents(t, mainRepo, map[string]string{
+			"MERGE_HEAD": "main head\n",
+			"MERGE_MSG":  "main msg\n",
+			"MERGE_MODE": "main mode\n",
+		})
+		linkedContents := map[string]string{
+			"MERGE_HEAD": "linked head\n",
+			"MERGE_MSG":  "linked msg\n",
+			"MERGE_MODE": "linked mode\n",
+		}
+		linkedMerges := writeMergeMetadataContents(t, linkedRepo, linkedContents)
 		tx, err := Begin(ctx, linkedRepo, "linked-transaction")
 		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(tx.Original.Merge, linkedMerges) {
+			t.Fatalf("linked merge checkpoint = %#v, want linked worktree metadata %#v", tx.Original.Merge, linkedMerges)
+		}
+		if err := os.WriteFile(filepath.Join(mainRepo.GitDir, "MERGE_MSG"), []byte("main changed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.checkProtected(ctx, tx.Original); err != nil {
+			t.Fatalf("main worktree merge drift changed linked protection: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(linkedRepo.GitDir, "MERGE_MODE"), []byte("linked changed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		requireRecovery(t, tx.checkProtected(ctx, tx.Original), "merge metadata changed outside the transaction")
+		if err := os.WriteFile(filepath.Join(linkedRepo.GitDir, "MERGE_MODE"), []byte(linkedContents["MERGE_MODE"]), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Close(); err != nil {

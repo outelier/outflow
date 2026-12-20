@@ -238,6 +238,8 @@ func runFakeGit(args []string) int {
 		return fakeGitOutput("maybe\n")
 	case "path":
 		return fakeGitOutput(os.Getenv(fakeGitPathOutputEnv) + "\n")
+	case "verbatim":
+		return fakeGitOutput(os.Getenv(fakeGitPathOutputEnv))
 	case "exit":
 		if value, err := strconv.Atoi(os.Getenv(fakeGitExitEnv)); err == nil {
 			return value

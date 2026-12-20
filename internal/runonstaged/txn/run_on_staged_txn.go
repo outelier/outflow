@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -852,14 +853,31 @@ func (t *Transaction) currentBranch(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("resolve current branch: %w", err)
 }
 
+// mergeHashes hashes Git's merge metadata. One rev-parse invocation resolves
+// all three paths when its reply is unambiguous; extra LF delimiters are
+// ambiguous, and canonicalized symlink targets can change a basename or parent,
+// so other replies resolve each path individually and verify the exact raw
+// bytes. Neither path is cached.
 func (t *Transaction) mergeHashes(ctx context.Context) (map[string]string, error) {
-	result := make(map[string]string, 3)
-	for _, name := range []string{"MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"} {
-		path, err := gitPath(ctx, *t.Repo, name)
+	names := []string{"MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"}
+	output, err := t.Repo.Run(ctx, "rev-parse", "--path-format=absolute",
+		"--git-path", names[0], "--git-path", names[1], "--git-path", names[2])
+	if err != nil {
+		return nil, err
+	}
+	paths, direct, err := parseMergePaths(output, names, runtime.GOOS)
+	if err != nil {
+		return nil, err
+	}
+	if !direct {
+		paths, err = resolveMergePathsIndividually(ctx, *t.Repo, names, output)
 		if err != nil {
 			return nil, err
 		}
-		hash, exists, err := hashFileIfExists(path)
+	}
+	result := make(map[string]string, len(names))
+	for index, name := range names {
+		hash, exists, err := hashFileIfExists(paths[index])
 		if err != nil {
 			return nil, err
 		}
@@ -868,6 +886,34 @@ func (t *Transaction) mergeHashes(ctx context.Context) (map[string]string, error
 		}
 	}
 	return result, nil
+}
+
+// resolveMergePathsIndividually resolves each merge metadata path once, requires
+// a final LF on every raw individual reply, then compares the exact raw replies
+// with the batched reply byte-for-byte so CR/LF differences, extra complete
+// paths, or extra text are rejected.
+func resolveMergePathsIndividually(ctx context.Context, repo gitx.Repository, names []string, batch []byte) ([]string, error) {
+	paths := make([]string, len(names))
+	var individual []byte
+	for index, name := range names {
+		raw, err := gitPathOutput(ctx, repo, name)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+			return nil, fmt.Errorf("malformed rev-parse --git-path output: path for %q is missing final newline", name)
+		}
+		path, err := cleanAbsoluteGitPath(raw, fmt.Sprintf("path for %q", name))
+		if err != nil {
+			return nil, err
+		}
+		paths[index] = path
+		individual = append(individual, raw...)
+	}
+	if !bytes.Equal(batch, individual) {
+		return nil, fmt.Errorf("malformed rev-parse --git-path output: individual resolutions do not match the batch")
+	}
+	return paths, nil
 }
 
 func (t *Transaction) backupIndex() error {

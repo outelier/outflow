@@ -45,7 +45,7 @@ func TestBeginRejectsGitPathAndMergeMetadataFailures(t *testing.T) {
 		},
 		{
 			name:    "merge_metadata_path",
-			matcher: fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"),
+			matcher: fakeGitCommand("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD", "--git-path", "MERGE_MSG", "--git-path", "MERGE_MODE"),
 		},
 	}
 	for _, tc := range cases {
