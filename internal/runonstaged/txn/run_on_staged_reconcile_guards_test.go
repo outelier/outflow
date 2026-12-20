@@ -61,6 +61,10 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	if err := configureNativeGitFixture(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	fakeGitReal, fakeGitSetupErr = resolveRealGit()
 	if fakeGitSetupErr == nil {
 		fakeGitExecutableDir, fakeGitSetupErr = copyTestExecutable()
