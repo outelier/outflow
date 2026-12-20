@@ -17,6 +17,65 @@ jobs:
         with: { repository: "${{ github.repository }}", ref: "${{ github.sha }}", persist-credentials: false }
       - uses: actions/setup-go@v7
         with: { go-version: "1.27.5", cache: false }
+      - name: Measure Git launch overhead (read-only probe)
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $false
+          $lines = [System.Collections.Generic.List[string]]::new(); $status = 'unavailable'; $reason = ''
+          function Invoke-Native([string]$Exe, [string[]]$Argv) { $o = @(& $Exe @Argv 2>&1); $c = $LASTEXITCODE; [pscustomobject]@{ Code = $c; Text = ((@($o) -join "`n").Trim()) } }
+          function Test-SafePath([string]$Root, [string]$Path, [string]$Kind) { $r = [IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('\','/')); $p = [IO.Path]::GetFullPath($Path)
+            if (-not $p.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+            $parts = @($p.Substring($r.Length).TrimStart([char[]]@('\','/')) -split '[\\/]')
+            if ($parts.Count -eq 0 -or $parts -contains '' -or $parts -contains '.' -or $parts -contains '..') { return $false }
+            $cur = $r; foreach ($s in @('') + $parts) {
+              if ($s) { $cur = [IO.Path]::Combine($cur, $s) }
+              if (-not (Test-Path -LiteralPath $cur) -or (([IO.File]::GetAttributes($cur) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return $false }
+            }
+            if ($Kind -eq 'leaf') { return (Test-Path -LiteralPath $p -PathType Leaf) }; return (Test-Path -LiteralPath $p -PathType Container)
+          }
+          try { $root = [IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'Git'))
+            $firstCmd = Get-Command -Name git -All -ErrorAction Stop | Select-Object -First 1; $firstTarget = if ($firstCmd.Path) { $firstCmd.Path } elseif ($firstCmd.Definition) { $firstCmd.Definition } else { $firstCmd.Name }
+            $lines.Add("Unrestricted git resolution (not executed): type=$($firstCmd.CommandType) target=$firstTarget")
+            $appCmd = @(Get-Command -Name git -CommandType Application -ErrorAction Stop) | Select-Object -First 1
+            if ($null -eq $appCmd) { throw 'PATH application not found' }; $app = [IO.Path]::GetFullPath([string]$appCmd.Path)
+            $trusted = @([IO.Path]::Combine($root,'bin','git.exe'), [IO.Path]::Combine($root,'cmd','git.exe'))
+            if ($trusted -notcontains $app -or -not (Test-SafePath $root $app 'leaf')) { throw 'PATH application not trusted installed bin/git.exe or cmd/git.exe' }
+            $ver = Invoke-Native $app @('--version'); $exec = Invoke-Native $app @('--exec-path'); $build = Invoke-Native $app @('version','--build-options')
+            $arch = ($build.Text -split "`n" | Where-Object { $_ -match '^\s*cpu:\s*(.+?)\s*$' } | Select-Object -First 1); $archText = if ($arch -and $arch -match '^\s*cpu:\s*(.+?)\s*$') { $Matches[1] } else { 'unavailable' }
+            $lines.Add("PATH application: path=$app | version=$($ver.Text) | exec_path=$($exec.Text) | exec_exit=$($exec.Code) | version_exit=$($ver.Code) | arch=$archText")
+            if ($ver.Code -ne 0 -or $exec.Code -ne 0) { throw 'PATH application query failed' }
+            $execFull = [IO.Path]::GetFullPath($exec.Text.Trim()); $rootFull = [IO.Path]::GetFullPath($root).TrimEnd([char[]]@('\','/'))
+            if (-not $execFull.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'exec-path outside trusted root' }
+            $seg = @($execFull.Substring($rootFull.Length).TrimStart([char[]]@('\','/')) -split '[\\/]')
+            if ($seg.Count -lt 2 -or $seg -contains '' -or $seg -contains '.' -or $seg -contains '..' -or $seg[-2] -ine 'libexec' -or $seg[-1] -ine 'git-core') { throw 'exec-path lacks structural libexec/git-core' }
+            if (-not (Test-SafePath $root $execFull 'dir')) { throw 'exec-path rejected' }
+            $prefix = if ($seg.Count -gt 2) { $seg[0..($seg.Count-3)] -join '\' } else { '' }
+            $direct = [IO.Path]::Combine([IO.Path]::Combine($root, $prefix), 'bin', 'git.exe')
+            if (-not (Test-SafePath $root $direct 'leaf')) { throw 'direct bin/git.exe rejected' }
+            $dver = Invoke-Native $direct @('--version'); $revArgs = @('rev-parse','--path-format=absolute','--git-path','MERGE_HEAD','--git-path','MERGE_MSG','--git-path','MERGE_MODE')
+            $arev = Invoke-Native $app $revArgs; $drev = Invoke-Native $direct $revArgs
+            $lines.Add("Direct candidate: path=$direct")
+            $lines.Add("Version: path_exit=$($ver.Code) path_text=$($ver.Text) | direct_exit=$($dver.Code) direct_text=$($dver.Text)")
+            $lines.Add("Rev-parse: path_exit=$($arev.Code) path_output=$($arev.Text) | direct_exit=$($drev.Code) direct_output=$($drev.Text)")
+            if ($dver.Code -ne 0 -or $dver.Text -cne $ver.Text -or $arev.Code -ne 0 -or $drev.Code -ne 0 -or $arev.Code -ne $drev.Code -or $arev.Text -cne $drev.Text) { throw 'candidate verification mismatch' }
+            foreach ($round in @(@{ n=1; order=@('path','direct') }, @{ n=2; order=@('direct','path') })) {
+              $samples = @{ path = [System.Collections.Generic.List[double]]::new(); direct = [System.Collections.Generic.List[double]]::new() }; $exes = @{ path = $app; direct = $direct }
+              for ($i=0; $i -lt 50; $i++) { foreach ($k in $round.order) {
+                $sw = [System.Diagnostics.Stopwatch]::StartNew(); & $exes[$k] @revArgs | Out-Null; $code = $LASTEXITCODE; $sw.Stop()
+                if ($code -ne 0) { throw "Benchmark invocation failed: $k exit=$code" }
+                $samples[$k].Add($sw.Elapsed.TotalMilliseconds)
+              } }
+              $parts = foreach ($k in @('path','direct')) { $m = $samples[$k] | Measure-Object -Sum; "{0} count={1} total_ms={2}" -f $k, $samples[$k].Count, ([math]::Round([double]$m.Sum, 3)).ToString('F3', [Globalization.CultureInfo]::InvariantCulture) }
+              $lines.Add(("Round {0} ({1}-first): {2}" -f $round.n, $round.order[0], ($parts -join '; ')))
+            }
+            $status = 'measured'
+          } catch { $reason = $_.Exception.Message }
+          $head = "Git launch probe: status=$status"; if ($reason) { $head += " reason=$reason" }; $lines.Insert(0, "$head [read-only microbenchmark; 50 starts/exe/round; 2 rounds]")
+          $text = ($lines -join "`n") + "`n"; Write-Output $text
+          try { if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $text -Encoding utf8 } } catch { }
+          exit 0
       - name: Run manual diagnostic (not a gate)
         shell: pwsh
         env:
