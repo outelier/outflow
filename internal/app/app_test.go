@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -1795,6 +1796,60 @@ func TestPostCommitHookRoles(t *testing.T) {
 		}
 		assertUnchanged(t, foreignPath, foreign, true)
 	})
+}
+
+func TestPostCommitRoleRecognizesGlobalFlagsBeforeSubcommand(t *testing.T) {
+	cases := []struct {
+		name    string
+		command func(string) string
+	}{
+		{"json flag", func(string) string { return "[outflow, --json, run-on-staged]" }},
+		{"cwd value flag", func(dir string) string {
+			return fmt.Sprintf("[outflow, --cwd, %s, run-on-staged]", strconv.Quote(filepath.ToSlash(dir)))
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initRepository(t)
+			configPath := writeConfig(t, dir, fmt.Sprintf(`version: 1
+hooks:
+  pre-commit:
+    - %s
+  post-commit:
+    - [tool]
+run-on-staged:
+  tasks:
+    - name: format
+      include: ["*.txt"]
+      commands: [[tool]]
+`, tc.command(dir)))
+			installPreCommit(t, dir, configPath)
+			postPath := filepath.Join(dir, ".git", "hooks", "post-commit")
+			wrapper, present, _ := readFileIfExists(t, postPath)
+			if !present {
+				t.Fatal("pre-commit install did not create the post-commit cleanup wrapper")
+			}
+			post, count := statusFor(hookStatus(t, dir, ""), "post-commit")
+			if count != 1 || post.State != "owned" || !post.Owned || post.Configured || !post.Internal {
+				t.Fatalf("post-commit after pre-commit install = %#v, want owned internal cleanup only", post)
+			}
+
+			installPreCommit(t, dir, configPath)
+			post, count = statusFor(hookStatus(t, dir, ""), "post-commit")
+			if count != 1 || !post.Owned || post.Configured || !post.Internal {
+				t.Fatalf("post-commit after repeated pre-commit install = %#v, want retained internal cleanup only", post)
+			}
+			assertUnchanged(t, postPath, wrapper, true)
+
+			if result := runCLI(t, dir, configPath, "hooks", "install", "post-commit"); result.code != cli.ExitOK {
+				t.Fatalf("install post-commit exit = %d (%s)", result.code, result.err)
+			}
+			post, count = statusFor(hookStatus(t, dir, ""), "post-commit")
+			if count != 1 || !post.Owned || !post.Configured || !post.Internal {
+				t.Fatalf("post-commit after explicit install = %#v, want configured and internal roles", post)
+			}
+		})
+	}
 }
 
 func mustRead(t *testing.T, path string) []byte {

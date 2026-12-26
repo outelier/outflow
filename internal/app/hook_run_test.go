@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1745,6 +1746,187 @@ func testPostIndexChangeContract(t *testing.T, binary string) {
 				t.Fatalf("index does not hold the staged change: %q", got)
 			}
 		})
+}
+
+func readContractRecords(t *testing.T, path string) []contractInvocation {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []contractInvocation
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var record contractInvocation
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, record)
+	}
+	return records
+}
+
+func TestNativePreCommitMarksGlobalFlagRunOnStaged(t *testing.T) {
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
+	if err := os.Unsetenv("OUTFLOW_INTERNAL_PRE_COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "0")
+	t.Setenv("GIT_INDEX_FILE", "")
+	if err := os.Unsetenv("GIT_INDEX_FILE"); err != nil {
+		t.Fatal(err)
+	}
+
+	binary := buildSelfBinary(t)
+	root := initRepository(t)
+	writeRepoFile(t, root, "a.txt", "base\n")
+	runGit(t, root, "add", "--", "a.txt")
+	runGit(t, root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false", "commit", "-m", "base")
+	writeRepoFile(t, root, "a.txt", "changed\n")
+	runGit(t, root, "add", "--", "a.txt")
+
+	directPath := filepath.Join(t.TempDir(), "direct.jsonl")
+	siblingPath := filepath.Join(t.TempDir(), "sibling.jsonl")
+	writeConfig(t, root, fmt.Sprintf(`version: 1
+hooks:
+  pre-commit:
+    - [outflow, --json, run-on-staged]
+    - %s
+run-on-staged:
+  tasks:
+    - name: probe
+      include: ["a.txt"]
+      commands: [%s]
+`, pathLimitedHelperCommand(t, "record", siblingPath), pathLimitedHelperCommand(t, "record", directPath)))
+
+	native := exec.CommandContext(t.Context(), binary, "--", "hooks", "run", "pre-commit")
+	native.Dir = root
+	if out, err := native.CombinedOutput(); err != nil {
+		t.Fatalf("native pre-commit: %v\n%s", err, out)
+	}
+	direct := readContractRecords(t, directPath)
+	if len(direct) != 1 {
+		t.Fatalf("native direct records = %d, want 1", len(direct))
+	}
+	if got := direct[0].Env["OUTFLOW_INTERNAL_PRE_COMMIT"]; got != "1" {
+		t.Fatalf("native direct child marker = %q, want 1 (env=%v)", got, direct[0].Env)
+	}
+	sibling := readContractRecords(t, siblingPath)
+	if len(sibling) != 1 {
+		t.Fatalf("native sibling records = %d, want 1", len(sibling))
+	}
+	if got, ok := sibling[0].Env["OUTFLOW_INTERNAL_PRE_COMMIT"]; ok {
+		t.Fatalf("non-direct pre-commit command received marker %q", got)
+	}
+
+	manual := exec.CommandContext(t.Context(), binary, "--cwd", root, "hooks", "run", "pre-commit")
+	manual.Env = append(os.Environ(), "PATH="+filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := manual.CombinedOutput(); err != nil {
+		t.Fatalf("manual hooks run pre-commit: %v\n%s", err, out)
+	}
+	direct = readContractRecords(t, directPath)
+	if len(direct) != 2 {
+		t.Fatalf("manual-direct records = %d, want 2", len(direct))
+	}
+	if got, ok := direct[1].Env["OUTFLOW_INTERNAL_PRE_COMMIT"]; ok {
+		t.Fatalf("hooks run pre-commit direct child received marker %q", got)
+	}
+	sibling = readContractRecords(t, siblingPath)
+	if len(sibling) != 2 {
+		t.Fatalf("manual-sibling records = %d, want 2", len(sibling))
+	}
+	if got, ok := sibling[1].Env["OUTFLOW_INTERNAL_PRE_COMMIT"]; ok {
+		t.Fatalf("hooks run pre-commit non-direct command received marker %q", got)
+	}
+}
+
+func TestPathLimitedCommitEndToEnd(t *testing.T) {
+	t.Setenv("OUTFLOW_INTERNAL_PRE_COMMIT", "")
+	if err := os.Unsetenv("OUTFLOW_INTERNAL_PRE_COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OUTFLOW_SKIP_HOOKS", "0")
+	t.Setenv("GIT_INDEX_FILE", "")
+	if err := os.Unsetenv("GIT_INDEX_FILE"); err != nil {
+		t.Fatal(err)
+	}
+
+	binary := buildSelfBinary(t)
+	root := initRepository(t)
+	runGit(t, root, "config", "core.hooksPath", ".git/hooks")
+	writeRepoFile(t, root, "a.txt", "base a\n")
+	writeRepoFile(t, root, "b.txt", "base b\n")
+	runGit(t, root, "add", "--", "a.txt", "b.txt")
+	runGit(t, root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false", "commit", "-m", "base")
+
+	probePath := filepath.Join(t.TempDir(), "probe.jsonl")
+	configPath := writeConfig(t, root, fmt.Sprintf(`version: 1
+hooks:
+  pre-commit:
+    - [outflow, --json, --cwd, %s, run-on-staged]
+run-on-staged:
+  tasks:
+    - name: probe
+      include: ["a.txt"]
+      commands: [%s]
+    - name: format
+      include: ["a.txt"]
+      commands: [%s]
+`, strconv.Quote(filepath.ToSlash(root)), pathLimitedHelperCommand(t, "record", probePath), pathLimitedHelperCommand(t, "format", "{files}")))
+
+	if out, err := pathLimitedCommand(t, root, binary, "--cwd", root, "--config", configPath, "hooks", "install", "pre-commit"); err != nil {
+		t.Fatalf("install pre-commit: %v\n%s", err, out)
+	}
+	post, count := statusFor(hookStatus(t, root, configPath), "post-commit")
+	if count != 1 || post.State != "owned" || !post.Owned || post.Configured || !post.Internal {
+		t.Fatalf("post-commit cleanup role = %#v, count %d", post, count)
+	}
+
+	writeRepoFile(t, root, "a.txt", "changed a\n")
+	writeRepoFile(t, root, "b.txt", "changed b\n")
+	runGit(t, root, "add", "--", "a.txt", "b.txt")
+	runGit(t, root, "update-index", "--assume-unchanged", "b.txt")
+	unrelated := runGitOutput(t, root, "ls-files", "-v", "-s", "--", "b.txt")
+	stagedB := runGitOutput(t, root, "show", ":b.txt")
+
+	if out, err := pathLimitedCommand(t, root, "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false", "commit", "-m", "limited", "--", "a.txt"); err != nil {
+		t.Fatalf("path-limited commit: %v\n%s", err, out)
+	}
+
+	records := readContractRecords(t, probePath)
+	if len(records) != 1 {
+		t.Fatalf("probe records = %d, want 1", len(records))
+	}
+	if got := records[0].Env["OUTFLOW_INTERNAL_PRE_COMMIT"]; got != "1" {
+		t.Fatalf("Run on Staged task marker = %q, want 1 (env=%v)", got, records[0].Env)
+	}
+	if got := runGitOutput(t, root, "show", "HEAD:a.txt"); got != "formatted\n" {
+		t.Fatalf("committed a.txt = %q, want formatted", got)
+	}
+	if got := runGitOutput(t, root, "show", ":a.txt"); got != "formatted\n" {
+		t.Fatalf("reconciled a.txt index = %q, want formatted", got)
+	}
+	if got := readRepoFile(t, root, "a.txt"); got != "formatted\n" {
+		t.Fatalf("reconciled a.txt worktree = %q, want formatted", got)
+	}
+	if got := runGitOutput(t, root, "show", "HEAD:b.txt"); got != "base b\n" {
+		t.Fatalf("committed b.txt = %q, want unchanged base", got)
+	}
+	if got := runGitOutput(t, root, "show", ":b.txt"); got != stagedB {
+		t.Fatalf("unrelated staged b.txt index = %q, want %q", got, stagedB)
+	}
+	if got := readRepoFile(t, root, "b.txt"); got != "changed b\n" {
+		t.Fatalf("unrelated b.txt worktree = %q, want unchanged staged content", got)
+	}
+	if got := runGitOutput(t, root, "ls-files", "-v", "-s", "--", "b.txt"); got != unrelated {
+		t.Fatalf("unrelated staged b.txt entry changed: %q -> %q", unrelated, got)
+	}
+	journal := repositoryGitPath(t, root, ".outflow/run-on-staged/journal.json")
+	if _, err := os.Stat(journal); !os.IsNotExist(err) {
+		t.Fatalf("post-commit left the journal: %v", err)
+	}
 }
 
 // TestPostCommitMarkerHelper is the re-executed test binary used as a marker

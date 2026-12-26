@@ -515,6 +515,46 @@ func readFile(t *testing.T, path string) []byte {
 	return data
 }
 
+func TestDirectRunOnStagedWithGlobalFlags(t *testing.T) {
+	cases := []struct {
+		name    string
+		command []string
+		want    bool
+	}{
+		{"bare", []string{"outflow", "run-on-staged"}, true},
+		{"json before subcommand", []string{"outflow", "--json", "run-on-staged"}, true},
+		{"cwd value before subcommand", []string{"outflow", "--cwd", "repo", "run-on-staged", "--scope", "src"}, true},
+		{"config equals before subcommand", []string{"outflow", "--config=outflow.yaml", "run-on-staged"}, true},
+		{"cwd equals before subcommand", []string{"outflow", "--cwd=/abs", "run-on-staged"}, true},
+		{"terminator before subcommand", []string{"outflow", "--", "run-on-staged"}, true},
+		{"help before subcommand", []string{"outflow", "--help", "run-on-staged"}, true},
+		{"version before subcommand", []string{"outflow", "--version", "run-on-staged"}, true},
+		{"dry run before subcommand", []string{"outflow", "--dry-run", "run-on-staged"}, true},
+		{"scope recover after subcommand", []string{"outflow", "run-on-staged", "--scope", "recover"}, true},
+		{"json after subcommand", []string{"outflow", "run-on-staged", "--json"}, true},
+		{"recover after subcommand", []string{"outflow", "run-on-staged", "recover"}, false},
+		{"global json then recover", []string{"outflow", "--json", "run-on-staged", "recover"}, false},
+		{"json then recover after subcommand", []string{"outflow", "run-on-staged", "--json", "recover"}, false},
+		{"terminator then recover after subcommand", []string{"outflow", "run-on-staged", "--", "recover"}, false},
+		{"terminator then subcommand and recover", []string{"outflow", "--", "run-on-staged", "recover"}, false},
+		{"hooks run", []string{"outflow", "hooks", "run", "pre-commit"}, false},
+		{"other executable", []string{"sh", "run-on-staged"}, false},
+		{"scope without subcommand", []string{"outflow", "--scope", "recover"}, false},
+		{"cwd missing value", []string{"outflow", "--cwd"}, false},
+		{"conflicting flags", []string{"outflow", "--verbose", "--quiet", "run-on-staged"}, false},
+		{"cwd value begins with dash", []string{"outflow", "--cwd=-dir", "run-on-staged"}, false},
+		{"config value begins with dash", []string{"outflow", "--config=-x", "run-on-staged"}, false},
+		{"cwd consumes subcommand", []string{"outflow", "--cwd", "run-on-staged"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsDirectRunOnStaged(tc.command); got != tc.want {
+				t.Fatalf("IsDirectRunOnStaged(%q) = %t, want %t", tc.command, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRecoveryDoesNotEnableAutomaticCleanup(t *testing.T) {
 	for _, args := range [][]string{
 		{"recover"},
