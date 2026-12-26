@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The helper process is the test binary re-executed in a child. It lets the
@@ -47,7 +48,11 @@ func TestHelperProcess(t *testing.T) {
 			process, err := os.FindProcess(os.Getpid())
 			exitOnError(err)
 			exitOnError(process.Kill())
-			os.Exit(97)
+			// Kill does not wait for termination, so block until the delivered
+			// SIGKILL ends this helper.
+			for {
+				time.Sleep(time.Hour)
+			}
 		}
 	}
 	exitOnError(recordFromEnvironment(args))

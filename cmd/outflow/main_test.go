@@ -782,7 +782,11 @@ func TestNativeHookHelper(t *testing.T) {
 		process, err := os.FindProcess(os.Getpid())
 		helperFail(err)
 		helperFail(process.Kill())
-		os.Exit(97)
+		// Kill does not wait for termination, so block until the delivered
+		// SIGKILL ends this helper.
+		for {
+			time.Sleep(time.Hour)
+		}
 	case "code":
 		code, err := strconv.Atoi(args[1])
 		helperFail(err)
