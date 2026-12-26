@@ -693,25 +693,8 @@ func TestRegistryLocations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var owner lockx.Owner
-		if err := json.Unmarshal(lockData, &owner); err != nil {
-			t.Fatalf("lock metadata: %v", err)
-		}
-		hostname, err := os.Hostname()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if owner.PID != os.Getpid() {
-			t.Fatalf("lock PID = %d, want %d", owner.PID, os.Getpid())
-		}
-		if owner.Command != "outflow hooks" {
-			t.Fatalf("lock command = %q, want %q", owner.Command, "outflow hooks")
-		}
-		if owner.StartedAt.IsZero() {
-			t.Fatal("lock started_at is zero")
-		}
-		if owner.Hostname != hostname {
-			t.Fatalf("lock hostname = %q, want %q", owner.Hostname, hostname)
+		if len(lockData) != 0 {
+			t.Fatalf("lock metadata after release = %q, want cleared", lockData)
 		}
 		if _, err := os.Stat(filepath.Join(repo.GitDir, "outflow")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("legacy registry path: %v", err)

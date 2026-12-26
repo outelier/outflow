@@ -9,10 +9,13 @@ use File::Spec;
 use File::Temp qw(tempdir);
 use FindBin qw($Bin);
 use Cwd qw(abs_path);
+use Config;
+use Errno qw(EIO);
 use IPC::Open3;
 use Symbol qw(gensym);
 
 my $scripts_dir = abs_path($Bin);
+my $perl        = $Config{perlpath};
 my $check       = File::Spec->catfile($scripts_dir, 'check-commits');
 my $hooks_dir   = abs_path(
     File::Spec->catdir($scripts_dir, File::Spec->updir, '.githooks')
@@ -73,6 +76,247 @@ sub run_shim {
     return run_cmd($stdin, $shim, @args);
 }
 
+sub run_cmd_in {
+    my ($cwd, $stdin, @cmd) = @_;
+    my $previous = Cwd::getcwd();
+    chdir $cwd or die "chdir $cwd: $!";
+    my @result = run_cmd($stdin, @cmd);
+    chdir $previous or die "chdir $previous: $!";
+    return @result;
+}
+
+# Direct invocations with an explicit working tree, editor environment, and PATH.
+sub run_check_with_env {
+    my ($cwd, $editor, $path, $stdin, @args) = @_;
+    local $ENV{GIT_EDITOR};
+    if (defined $editor) {
+        $ENV{GIT_EDITOR} = $editor;
+    }
+    else {
+        delete $ENV{GIT_EDITOR};
+    }
+    local $ENV{PATH} = $path if defined $path;
+    return run_cmd_in($cwd, $stdin, $perl, $check, @args);
+}
+
+sub run_check_fake_git {
+    my ($fake_bin, $mode, $cwd, $file) = @_;
+    local $ENV{GIT_EDITOR} = ':';
+    local $ENV{PATH} = $fake_bin;
+    local $ENV{FAKE_COMMIT_CLEANUP} = 'strip';
+    local $ENV{FAKE_STRIPSPACE} = $mode;
+    return run_cmd_in($cwd, '', $perl, $check, $file);
+}
+
+sub write_fake_git {
+    my ($dir) = @_;
+    my $path = File::Spec->catfile($dir, 'git');
+    my $body = <<'FAKE_GIT';
+#!/bin/sh
+if [ "$1" = "config" ] && [ "$2" = "--get" ]; then
+    if [ "$3" = "commit.cleanup" ]; then
+        printf '%s\n' "${FAKE_COMMIT_CLEANUP:-}"
+        exit 0
+    fi
+    exit 1
+fi
+if [ "$1" = "stripspace" ]; then
+    case "${FAKE_STRIPSPACE:-}" in
+        fail-stderr)
+            printf 'fake stripspace exploded\n' >&2
+            exit 3
+            ;;
+        fail-silent)
+            exit 4
+            ;;
+        close-early)
+            exit 0
+            ;;
+        *)
+            exit 5
+            ;;
+    esac
+fi
+exit 6
+FAKE_GIT
+    write_bytes($path, $body);
+    chmod 0755, $path or die "chmod $path: $!";
+    return $path;
+}
+
+sub write_fault_module {
+    my ($dir) = @_;
+    my $path = File::Spec->catfile($dir, 'PerlFault.pm');
+    my $body = <<'PERL_FAULT';
+package PerlFault::False;
+
+use overload 'bool' => sub { 0 }, '""' => sub { '' }, fallback => 1;
+
+package PerlFault;
+
+use strict;
+use warnings;
+use Errno qw(EINTR EIO);
+
+my $mode = $ENV{PERL_FAULT_MODE} || '';
+my $used = 0;
+
+sub mark_fault {
+    my ($name) = @_;
+    my $path = $ENV{PERL_FAULT_MARKER};
+    return unless defined $path && length $path;
+    open my $fh, '>>:raw', $path or die "open $path: $!";
+    print {$fh} "$name\n";
+    close $fh or die "close $path: $!";
+}
+
+INIT {
+    if ($mode eq 'strip-undef-input') {
+        no warnings 'redefine';
+        my $original = \&main::strip_comments;
+        *main::strip_comments = sub {
+            mark_fault($mode);
+            return $original->(undef);
+        };
+    }
+}
+
+if ($mode eq 'binmode-fail') {
+    *CORE::GLOBAL::binmode = sub (*;$) {
+        my $caller = (caller(1))[3] // '';
+        if ($caller eq 'main::read_source' && !$used++) {
+            mark_fault($mode);
+            $! = EIO;
+            return 0;
+        }
+        return defined $_[1]
+            ? CORE::binmode($_[0], $_[1])
+            : CORE::binmode($_[0]);
+    };
+}
+elsif ($mode eq 'close-fail') {
+    *CORE::GLOBAL::close = sub {
+        my $caller = (caller(1))[3] // '';
+        if ($caller eq 'main::read_source' && !$used++) {
+            mark_fault($mode);
+            $! = EIO;
+            return 0;
+        }
+        return CORE::close($_[0]);
+    };
+}
+elsif ($mode eq 'readline-fail') {
+    *CORE::GLOBAL::readline = sub {
+        my $caller = (caller(1))[3] // '';
+        if ($caller eq 'main::read_source' && !$used++) {
+            mark_fault($mode);
+            $! = EIO;
+            return undef;
+        }
+        return CORE::readline($_[0]);
+    };
+}
+elsif ($mode eq 'syswrite-fail') {
+    *CORE::GLOBAL::syswrite = sub {
+        my $caller = (caller(1))[3] // '';
+        if ($caller eq 'main::run_filter' && !$used++) {
+            mark_fault($mode);
+            $! = EIO;
+            return undef;
+        }
+        return CORE::syswrite($_[0], $_[1],
+            defined $_[2] ? $_[2] : length($_[1]));
+    };
+}
+elsif ($mode eq 'sysread-eintr-once') {
+    *CORE::GLOBAL::sysread = sub {
+        my $caller = (caller(1))[3] // '';
+        if ($caller eq 'main::run_filter' && !$used++) {
+            mark_fault($mode);
+            $! = EINTR;
+            return undef;
+        }
+        return CORE::sysread($_[0], $_[1], $_[2]);
+    };
+}
+elsif ($mode eq 'sysread-eio') {
+    *CORE::GLOBAL::sysread = sub {
+        my $caller = (caller(1))[3] // '';
+        if ($caller eq 'main::run_filter' && !$used++) {
+            mark_fault($mode);
+            $! = EIO;
+            return undef;
+        }
+        return CORE::sysread($_[0], $_[1], $_[2]);
+    };
+}
+elsif ($mode eq 'select-empty-once') {
+    *CORE::GLOBAL::select = sub {
+        my $caller = (caller(1))[3] // '';
+        if ($caller eq 'IO::Select::select' && !$used++) {
+            mark_fault($mode);
+            return 0;
+        }
+        return CORE::select($_[0]) if @_ == 1;
+        return CORE::select($_[0], $_[1], $_[2], $_[3]) if @_ == 4;
+        return CORE::select();
+    };
+}
+elsif ($mode eq 'open3-undef') {
+    require IPC::Open3;
+    no warnings 'redefine';
+    *IPC::Open3::open3 = sub {
+        mark_fault($mode);
+        return undef;
+    };
+}
+elsif ($mode eq 'decode-false-die') {
+    require Encode;
+    no warnings 'redefine';
+    my $exception = bless {}, 'PerlFault::False';
+    *Encode::decode = sub ($$;$) {
+        mark_fault($mode);
+        die $exception;
+    };
+}
+
+1;
+PERL_FAULT
+    write_bytes($path, $body);
+    return $path;
+}
+
+sub run_check_with_fault {
+    my ($mode, $cwd, $stdin, @args) = @_;
+    my $fault_lib = tempdir(CLEANUP => 1);
+    local $ENV{PERL_FAULT_MODE} = $mode;
+    my $marker = File::Spec->catfile(
+        $cwd, '.git', 'perl-fault-marker');
+    unlink $marker if -e $marker;
+    local $ENV{PERL_FAULT_MARKER} = $marker;
+    write_fault_module($fault_lib);
+    my @paths = ($fault_lib);
+    push @paths, $ENV{PERL5LIB}
+        if defined $ENV{PERL5LIB} && length $ENV{PERL5LIB};
+    local $ENV{PERL5LIB} = join($Config{path_sep}, @paths);
+    my $options = defined $ENV{PERL5OPT} ? $ENV{PERL5OPT} : '';
+    $options =~ s/\s+\z//;
+    local $ENV{PERL5OPT} =
+        (length $options ? "$options " : '') . '-MPerlFault';
+    local $ENV{GIT_EDITOR} = ':';
+    return run_cmd_in($cwd, $stdin, $perl, $check, @args);
+}
+
+sub assert_fault_marker {
+    my ($repo, $mode, $label) = @_;
+    my $marker = File::Spec->catfile(
+        $repo, '.git', 'perl-fault-marker');
+    my $present = -f $marker;
+    ok($present, "$label sets the fault marker");
+    is($present ? read_bytes($marker) : '', "$mode\n",
+        "$label fault marker records $mode");
+}
+
 sub git {
     my ($repo, @args) = @_;
     return run_cmd('', 'git', '-C', $repo, @args);
@@ -92,7 +336,16 @@ sub init_repo {
     must_git($repo, 'config', 'user.email', 'hook-test@example.invalid');
     must_git($repo, 'config', 'commit.gpgsign', 'false');
     must_git($repo, 'config', 'tag.gpgsign', 'false');
-    must_git($repo, 'config', 'core.hooksPath', $hooks_dir);
+
+    my $test_hooks = File::Spec->catdir($repo, '.git', 'test-hooks');
+    mkdir $test_hooks or die "mkdir $test_hooks: $!";
+    my $wrapper = File::Spec->catfile($test_hooks, 'commit-msg');
+    my $quoted_shim = $shim;
+    $quoted_shim =~ s/'/'\\''/g;
+    write_bytes($wrapper,
+        "#!/bin/sh\nexec '$quoted_shim' \"\$@\"\n");
+    chmod 0755, $wrapper or die "chmod $wrapper: $!";
+    must_git($repo, 'config', 'core.hooksPath', $test_hooks);
     return $repo;
 }
 
@@ -427,5 +680,359 @@ is($status, 0, 'real Git commit accepts lowercase non-ASCII');
 is(must_git($repo, 'show', '-s', '--format=%s', 'HEAD'),
     encode('UTF-8', "feat(core): add \x{00E4} checks\n"),
     'lowercase non-ASCII subject is stored unchanged');
+
+# --- Empty messages, read failures, and configuration branches -------------
+
+my $branch_repo = init_repo();
+
+my $missing_message = File::Spec->catfile($branch_repo, 'does-not-exist');
+($status, $stdout, $stderr) = run_check_with_env(
+    $branch_repo, ':', undef, '', $missing_message,
+);
+ok($status != 0, 'missing message file is rejected');
+like($stderr, qr/cannot open/, 'missing message file error names the failure');
+like($stderr, qr/does-not-exist/, 'missing message file error names the path');
+is($stdout, '', 'missing message file writes nothing to stdout');
+
+my $empty_message = File::Spec->catfile($branch_repo, 'empty-message');
+write_bytes($empty_message, '');
+($status, $stdout, $stderr) = run_check_with_env(
+    $branch_repo, ':', undef, '', $empty_message,
+);
+ok($status != 0, 'empty message file is rejected');
+like($stderr, qr/no commit title/, 'empty message file reports no title');
+is($stdout, '', 'empty message file writes nothing to stdout');
+
+($status, $stdout, $stderr) = run_check_with_env(
+    $branch_repo, ':', undef, '', '-',
+);
+ok($status != 0, 'empty stdin message is rejected');
+like($stderr, qr/no commit title/, 'empty stdin message reports no title');
+is($stdout, '', 'empty stdin message writes nothing to stdout');
+
+my $whitespace_only = encode('UTF-8', " \t\f\x0b\r\n\n   \n");
+($status, $stdout, $stderr) = run_check_with_env(
+    $branch_repo, ':', undef, $whitespace_only, '-',
+);
+ok($status != 0, 'whitespace-only message is rejected');
+like($stderr, qr/no commit title/, 'whitespace-only message reports no title');
+
+my $leading_blanks = encode('UTF-8',
+    "\n   \n\t\f\x0b\r\nfeat: leading blank lines\n\nUPPERCASE BODY\n");
+($status, $stdout, $stderr) = run_check_with_env(
+    $branch_repo, ':', undef, $leading_blanks, '-',
+);
+is($status, 0, 'leading blank and whitespace lines are skipped');
+is($stdout, '', 'leading blank acceptance writes nothing to stdout');
+
+my $crlf_title = encode('UTF-8', "feat: crlf title\r\n\r\nUPPERCASE BODY\n");
+($status, $stdout, $stderr) = run_check_with_env(
+    $branch_repo, ':', undef, $crlf_title, '-',
+);
+is($status, 0, 'CRLF title line endings are accepted');
+
+my $valid_message = File::Spec->catfile($branch_repo, 'valid-message');
+write_bytes($valid_message, encode('UTF-8', "feat: valid message\n"));
+
+my $empty_path = tempdir(CLEANUP => 1);
+($status, $stdout, $stderr) = run_check_with_env(
+    $branch_repo, ':', $empty_path, '', $valid_message,
+);
+ok($status != 0, 'validator fails when git cannot be executed');
+like($stderr, qr/cannot run 'git'/, 'missing git error names the command');
+like($stderr, qr/open3|exec|No such file/i,
+    'missing git error includes the execution failure');
+is($stdout, '', 'missing git error writes nothing to stdout');
+
+my $cleanup_repo = init_repo();
+my $cleanup_message = File::Spec->catfile($cleanup_repo, 'cleanup-message');
+write_bytes($cleanup_message,
+    encode('UTF-8', "# lowercase comment-like title\n"));
+
+($status, $stdout, $stderr) = run_check_with_env(
+    $cleanup_repo, undef, undef, '', $cleanup_message,
+);
+is($status, 0, 'unset GIT_EDITOR with default cleanup is non-editor');
+
+($status, $stdout, $stderr) = run_check_with_env(
+    $cleanup_repo, '', undef, '', $cleanup_message,
+);
+is($status, 0, 'empty GIT_EDITOR is non-editor');
+
+must_git($cleanup_repo, 'config', 'commit.cleanup', 'default');
+($status, $stdout, $stderr) = run_check_with_env(
+    $cleanup_repo, undef, undef, '', $cleanup_message,
+);
+is($status, 0, 'commit.cleanup=default falls back to editor detection');
+
+must_git($cleanup_repo, 'config', 'commit.cleanup', '');
+($status, $stdout, $stderr) = run_check_with_env(
+    $cleanup_repo, '', undef, '', $cleanup_message,
+);
+is($status, 0, 'empty commit.cleanup falls back to editor detection');
+
+my $strip_repo = init_repo();
+must_git($strip_repo, 'config', 'commit.cleanup', 'strip');
+
+my $long_title = 'feat: ' . ('a' x 9000);
+my $long_message = encode('UTF-8',
+    "$long_title\n# comment line\n\nUPPERCASE BODY\n");
+my $long_file = File::Spec->catfile($strip_repo, 'long-message');
+write_bytes($long_file, $long_message);
+($status, $stdout, $stderr) = run_check_with_env(
+    $strip_repo, ':', undef, '', $long_file,
+);
+is($status, 0, 'large stripped message is accepted across multiple writes');
+is($stdout, '', 'large stripped message writes nothing to stdout');
+is(read_bytes($long_file), $long_message,
+    'large stripped message file is unchanged');
+
+my $comment_only = File::Spec->catfile($strip_repo, 'comment-only');
+write_bytes($comment_only, encode('UTF-8', "# comment only\n\n   \n"));
+($status, $stdout, $stderr) = run_check_with_env(
+    $strip_repo, ':', undef, '', $comment_only,
+);
+ok($status != 0, 'comment-only stripped message is rejected');
+like($stderr, qr/no commit title/,
+    'comment-only stripped message reports no title');
+is($stdout, '', 'comment-only stripped message writes nothing to stdout');
+
+my $fake_bin = tempdir(CLEANUP => 1);
+write_fake_git($fake_bin);
+
+my $fake_message = File::Spec->catfile($branch_repo, 'fake-message');
+write_bytes($fake_message, encode('UTF-8', "# lowercase comment title\n"));
+
+($status, $stdout, $stderr) = run_check_fake_git(
+    $fake_bin, 'fail-stderr', $branch_repo, $fake_message,
+);
+ok($status != 0, 'git stripspace failure with stderr is rejected');
+like($stderr,
+    qr/git stripspace --strip-comments failed: fake stripspace exploded/,
+    'git stripspace stderr is reported');
+is($stdout, '', 'git stripspace failure writes nothing to stdout');
+
+($status, $stdout, $stderr) = run_check_fake_git(
+    $fake_bin, 'fail-silent', $branch_repo, $fake_message,
+);
+ok($status != 0, 'git stripspace failure without stderr is rejected');
+like($stderr, qr/git stripspace --strip-comments failed: exit 4/,
+    'silent git stripspace failure reports the exit status');
+is($stdout, '', 'silent stripspace failure writes nothing to stdout');
+
+my $huge_file = File::Spec->catfile($branch_repo, 'huge-message');
+write_bytes($huge_file, 'a' x 200000);
+{
+    # The validator inherits the ignored SIGPIPE disposition from this
+    # process, so syswrite returns EPIPE instead of dying on SIGPIPE.
+    local $SIG{PIPE} = 'IGNORE';
+    ($status, $stdout, $stderr) = run_check_fake_git(
+        $fake_bin, 'close-early', $branch_repo, $huge_file,
+    );
+}
+ok($status != 0,
+    'inherited ignored SIGPIPE closed filter stdin is rejected as empty');
+like($stderr, qr/no commit title/,
+    'inherited ignored SIGPIPE closed filter stdin leaves no title');
+is($stdout, '',
+    'inherited ignored SIGPIPE closed filter stdin writes nothing to stdout');
+
+my $scissors_marker =
+    ' ------------------------ >8 ------------------------';
+my $prefix_repo = init_repo();
+must_git($prefix_repo, 'config', 'commit.cleanup', 'scissors');
+
+sub write_prefix_message {
+    my ($repo, $name, $prefix) = @_;
+    my $path = File::Spec->catfile($repo, $name);
+    write_bytes($path, encode('UTF-8',
+        "$prefix$scissors_marker\nfeat: after scissors\n"));
+    return $path;
+}
+
+must_git($prefix_repo, 'config', 'core.commentString', '//');
+my $string_prefix_file =
+    write_prefix_message($prefix_repo, 'scissors-string', '//');
+($status, $stdout, $stderr) = run_check_with_env(
+    $prefix_repo, 'vi', undef, '', $string_prefix_file,
+);
+ok($status != 0, 'scissors cleanup honors core.commentString');
+like($stderr, qr/no commit title/,
+    'core.commentString truncates a first-line scissors marker');
+is($stdout, '', 'core.commentString rejection writes nothing to stdout');
+
+must_git($prefix_repo, 'config', 'core.commentString', 'auto');
+must_git($prefix_repo, 'config', 'core.commentChar', ';');
+my $auto_string_file =
+    write_prefix_message($prefix_repo, 'scissors-auto-string', ';');
+($status, $stdout, $stderr) = run_check_with_env(
+    $prefix_repo, 'vi', undef, '', $auto_string_file,
+);
+ok($status != 0, 'core.commentString=auto falls back to core.commentChar');
+like($stderr, qr/no commit title/,
+    'core.commentChar scissors marker is truncated');
+
+must_git($prefix_repo, 'config', 'core.commentString', '');
+must_git($prefix_repo, 'config', 'core.commentChar', 'auto');
+my $auto_char_file =
+    write_prefix_message($prefix_repo, 'scissors-auto-char', '#');
+($status, $stdout, $stderr) = run_check_with_env(
+    $prefix_repo, 'vi', undef, '', $auto_char_file,
+);
+ok($status != 0, 'empty core.commentString and auto comment char use #');
+like($stderr, qr/no commit title/,
+    'fallback comment prefix scissors marker is truncated');
+
+must_git($prefix_repo, 'config', '--unset', 'core.commentString');
+must_git($prefix_repo, 'config', 'core.commentChar', '');
+my $empty_char_file =
+    write_prefix_message($prefix_repo, 'scissors-empty-char', '#');
+($status, $stdout, $stderr) = run_check_with_env(
+    $prefix_repo, 'vi', undef, '', $empty_char_file,
+);
+ok($status != 0, 'empty core.commentChar falls back to #');
+like($stderr, qr/no commit title/,
+    'empty comment char scissors marker is truncated');
+
+my $non_editor_file =
+    write_prefix_message($prefix_repo, 'scissors-non-editor', '#');
+($status, $stdout, $stderr) = run_check_with_env(
+    $prefix_repo, ':', undef, '', $non_editor_file,
+);
+is($status, 0, 'non-editor scissors cleanup skips truncation');
+is($stdout, '', 'non-editor scissors acceptance writes nothing to stdout');
+
+my $inline_scissors = File::Spec->catfile(
+    $prefix_repo, 'scissors-inline');
+write_bytes($inline_scissors, encode('UTF-8',
+    "inline #$scissors_marker Feat: Uppercase After\n"));
+($status, $stdout, $stderr) = run_check_with_env(
+    $prefix_repo, 'vi', undef, '', $inline_scissors,
+);
+is($status, 256,
+    'mid-line comment scissors marker does not truncate uppercase message');
+like($stderr, qr/lowercase/,
+    'mid-line comment scissors marker leaves uppercase title rejected');
+unlike($stderr, qr/no commit title/,
+    'mid-line comment scissors marker is not treated as a marker line');
+is($stdout, '', 'mid-line scissors rejection writes nothing to stdout');
+
+my $inline_lowercase = File::Spec->catfile(
+    $prefix_repo, 'scissors-inline-lowercase');
+write_bytes($inline_lowercase, encode('UTF-8',
+    "inline #$scissors_marker feat: lowercase after\n"));
+($status, $stdout, $stderr) = run_check_with_env(
+    $prefix_repo, 'vi', undef, '', $inline_lowercase,
+);
+is($status, 0,
+    'mid-line comment scissors marker accepts a lowercase title');
+is($stdout, '', 'mid-line scissors acceptance writes nothing to stdout');
+
+# --- Deterministic CORE::GLOBAL fault injection for IO error branches -----
+
+my $valid_stdin = encode('UTF-8', "feat: fault injection input\n");
+my $eio = do { local $! = EIO; "$!" };
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'binmode-fail', $branch_repo, $valid_stdin, '-',
+);
+is($status, 256, 'binmode failure exits with status 1');
+is($stderr, "check-commits: cannot read stdin as raw bytes: $eio\n",
+    'binmode failure reports the injected error');
+is($stdout, '', 'binmode failure writes nothing to stdout');
+assert_fault_marker($branch_repo, 'binmode-fail', 'binmode failure');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'close-fail', $branch_repo, '', $valid_message,
+);
+is($status, 256, 'close failure exits with status 1');
+is($stderr, "check-commits: cannot close '$valid_message': $eio\n",
+    'close failure reports the injected error');
+is($stdout, '', 'close failure writes nothing to stdout');
+assert_fault_marker($branch_repo, 'close-fail', 'close failure');
+
+my $no_title_error =
+    "check-commits: no commit title found (the message is empty or contains only comments)\n";
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'readline-fail', $branch_repo, $valid_stdin, '-',
+);
+is($status, 256, 'stdin read failure exits with status 1');
+is($stderr, $no_title_error, 'stdin read failure returns empty message');
+is($stdout, '', 'stdin read failure writes nothing to stdout');
+assert_fault_marker($branch_repo, 'readline-fail', 'stdin read failure');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'readline-fail', $branch_repo, '', $valid_message,
+);
+is($status, 256, 'file read failure exits with status 1');
+is($stderr, $no_title_error, 'file read failure returns empty message');
+is($stdout, '', 'file read failure writes nothing to stdout');
+assert_fault_marker($branch_repo, 'readline-fail', 'file read failure');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'sysread-eio', $branch_repo, '', $valid_message,
+);
+is($status, 256, 'sysread failure exits with status 1');
+is($stderr, "check-commits: cannot read from 'git': $eio\n",
+    'sysread failure reports the injected error');
+is($stdout, '', 'sysread failure writes nothing to stdout');
+assert_fault_marker($branch_repo, 'sysread-eio', 'sysread failure');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'sysread-eintr-once', $branch_repo, '', $valid_message,
+);
+is($status, 0, 'single EINTR sysread is retried');
+is($stderr, '', 'single EINTR sysread emits no stderr');
+is($stdout, '', 'single EINTR sysread writes nothing to stdout');
+assert_fault_marker($branch_repo, 'sysread-eintr-once',
+    'single EINTR sysread');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'syswrite-fail', $strip_repo, '', $valid_message,
+);
+is($status, 256, 'syswrite failure exits with status 1');
+is($stderr, "check-commits: cannot write to 'git': $eio\n",
+    'syswrite failure reports the injected error');
+is($stdout, '', 'syswrite failure writes nothing to stdout');
+assert_fault_marker($strip_repo, 'syswrite-fail', 'syswrite failure');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'select-empty-once', $branch_repo, '', $valid_message,
+);
+is($status, 0, 'empty select result is retried');
+is($stderr, '', 'empty select result emits no stderr');
+is($stdout, '', 'empty select result writes nothing to stdout');
+assert_fault_marker($branch_repo, 'select-empty-once',
+    'empty select result');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'strip-undef-input', $strip_repo, '', $valid_message,
+);
+is($status, 256, 'undef filter input exits with status 1');
+is($stderr, $no_title_error, 'undef filter input is normalized to empty');
+is($stdout, '', 'undef filter input writes nothing to stdout');
+assert_fault_marker($strip_repo, 'strip-undef-input',
+    'undef filter input');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'open3-undef', $branch_repo, '', $valid_message,
+);
+is($status, 256, 'undef open3 result exits with status 1');
+is($stderr, "check-commits: cannot run 'git': unknown error\n",
+    'undef open3 result reports the unknown error fallback');
+is($stdout, '', 'undef open3 result writes nothing to stdout');
+assert_fault_marker($branch_repo, 'open3-undef', 'undef open3 result');
+
+($status, $stdout, $stderr) = run_check_with_fault(
+    'decode-false-die', $branch_repo, $valid_stdin, '-',
+);
+is($status, 256, 'false decode exception exits with status 1');
+is($stderr,
+    "check-commits: title is not valid UTF-8 (unknown decoding error)\n",
+    'false decode exception reports the unknown decoding error fallback');
+is($stdout, '', 'false decode exception writes nothing to stdout');
+assert_fault_marker($branch_repo, 'decode-false-die',
+    'false decode exception');
 
 done_testing();

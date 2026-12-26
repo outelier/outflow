@@ -14,10 +14,13 @@ import (
 
 // RecoveryResult describes the result, or the would-be result of a dry run.
 // Required includes refusals that deliberately preserve all transaction evidence.
+// Produced reports that recovery admitted the evidence and produced a state;
+// admission failures before a state exists leave it false.
 type RecoveryResult struct {
 	SchemaVersion int    `json:"schema_version"`
 	State         string `json:"state"`
 	Journal       string `json:"journal"`
+	Produced      bool   `json:"-"`
 }
 
 // Recover considers only durable evidence. It does not load configuration or
@@ -30,6 +33,7 @@ func Recover(ctx context.Context, repo gitx.Repository, dryRun bool) (RecoveryRe
 	}
 	if t == nil {
 		result.State = "none"
+		result.Produced = true
 		return result, nil
 	}
 	result.Journal = t.journalPath
@@ -46,6 +50,7 @@ func Recover(ctx context.Context, repo gitx.Repository, dryRun bool) (RecoveryRe
 	if err := t.admitJournal(journal); err != nil {
 		return result, err
 	}
+	result.Produced = true
 	state, err := t.recoverJournal(ctx, journal, dryRun)
 	if err != nil {
 		return result, fmt.Errorf("%w: preserved journal at %s: %w", ErrRecoveryRequired, t.journalPath, err)

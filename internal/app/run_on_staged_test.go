@@ -263,6 +263,24 @@ func TestRunOnStagedRealRunJSONSuccess(t *testing.T) {
 	if strings.Contains(result.out, "git version") || !strings.Contains(result.err, "[probe] git version") {
 		t.Fatalf("stdout = %q stderr = %q", result.out, result.err)
 	}
+
+	verbose := runCLI(t, dir, configPath, "--json", "--verbose", "run-on-staged")
+	if verbose.code != cli.ExitOK {
+		t.Fatalf("verbose exit = %d, stderr=%q", verbose.code, verbose.err)
+	}
+	if !strings.Contains(verbose.err, "task probe: passed (") {
+		t.Fatalf("verbose stderr = %q", verbose.err)
+	}
+	verboseDecoder := json.NewDecoder(strings.NewReader(verbose.out))
+	if err := verboseDecoder.Decode(&document); err != nil {
+		t.Fatalf("verbose stdout is not JSON: %v", err)
+	}
+	if err := verboseDecoder.Decode(&extra); err != io.EOF {
+		t.Fatalf("verbose stdout contains more than one JSON value: %v", err)
+	}
+	if document.SchemaVersion != 1 || len(document.Tasks) != 1 || document.Tasks[0].Name != "probe" {
+		t.Fatalf("verbose document = %#v", document)
+	}
 }
 
 func TestRunOnStagedRealRunTaskFailureIsExitOne(t *testing.T) {
@@ -281,8 +299,23 @@ func TestRunOnStagedRealRunTaskFailureIsExitOne(t *testing.T) {
 	if !strings.Contains(result.err, `task "probe" failed`) {
 		t.Fatalf("stderr = %q", result.err)
 	}
-	if result.out != "" {
-		t.Fatalf("in-process Core discarded the unavailable summary but stdout = %q", result.out)
+	var document struct {
+		SchemaVersion int      `json:"schema_version"`
+		Files         []string `json:"files"`
+		Tasks         []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"tasks"`
+		Restaged   []string `json:"restaged"`
+		RolledBack bool     `json:"rolled_back"`
+	}
+	if err := json.Unmarshal([]byte(result.out), &document); err != nil {
+		t.Fatalf("task failure summary = %q: %v", result.out, err)
+	}
+	if document.SchemaVersion != 1 || len(document.Files) != 1 || document.Files[0] != "a.txt" ||
+		len(document.Tasks) != 1 || document.Tasks[0].Name != "probe" || document.Tasks[0].Status != "failed" ||
+		document.Restaged == nil || len(document.Restaged) != 0 || !document.RolledBack {
+		t.Fatalf("task failure summary = %#v", document)
 	}
 	after, err := os.ReadFile(filepath.Join(dir, ".git", "index"))
 	if err != nil || !bytes.Equal(before, after) {
@@ -304,8 +337,8 @@ func TestRunOnStagedRealRunRecoveryIsExitThree(t *testing.T) {
 	if result.code != cli.ExitRecovery {
 		t.Fatalf("exit = %d, stderr=%q", result.code, result.err)
 	}
-	if result.out != "" {
-		t.Fatalf("preflight emitted a summary: %q", result.out)
+	if result.out != recoveryRequiredEnvelope {
+		t.Fatalf("preflight stdout = %q, want %q", result.out, recoveryRequiredEnvelope)
 	}
 	if !strings.Contains(result.err, "active journal") {
 		t.Fatalf("stderr = %q", result.err)
@@ -923,6 +956,14 @@ func TestRunOnStagedSummaryWriter(t *testing.T) {
 	if !strings.Contains(errOut.String(), "task task: passed (0ms)") {
 		t.Fatalf("verbose = %q", errOut.String())
 	}
+	out.Reset()
+	errOut.Reset()
+	if err := writeRunOnStagedSummary(cli.Invocation{JSON: true, Verbose: true, Streams: cli.Streams{Out: &out, Err: &errOut}}, summary); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != want || !strings.Contains(errOut.String(), "task task: passed (0ms)") {
+		t.Fatalf("verbose json = %q, stderr = %q", out.String(), errOut.String())
+	}
 	var empty bytes.Buffer
 	if err := writeRunOnStagedSummary(cli.Invocation{JSON: true, Streams: cli.Streams{Out: &empty}}, runonstaged.Summary{}); err != nil {
 		t.Fatal(err)
@@ -939,6 +980,9 @@ func TestRunOnStagedSummaryWriter(t *testing.T) {
 	}
 	if err := writeRunOnStagedSummary(cli.Invocation{Verbose: true, Streams: cli.Streams{Out: io.Discard, Err: failingWriter{err: sentinel}}}, summary); !errors.Is(err, sentinel) {
 		t.Fatalf("verbose error = %v", err)
+	}
+	if err := writeRunOnStagedSummary(cli.Invocation{JSON: true, Verbose: true, Streams: cli.Streams{Out: io.Discard, Err: failingWriter{err: sentinel}}}, summary); !errors.Is(err, sentinel) {
+		t.Fatalf("verbose json error = %v", err)
 	}
 }
 

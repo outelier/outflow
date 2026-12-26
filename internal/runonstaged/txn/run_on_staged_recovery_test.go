@@ -3,6 +3,7 @@ package txn
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -309,5 +310,48 @@ func TestRecoverRefusesMissingPostCommitExportWithGuidance(t *testing.T) {
 	}
 	if !bytes.Equal(before, fileBytes(t, f.Destination)) || !bytes.Equal(journal, fileBytes(t, f.JournalPath)) {
 		t.Fatal("missing export refusal changed destination or journal")
+	}
+}
+
+func TestRecoverNonContentionLeaseAcquisitionFailure(t *testing.T) {
+	_, repo := testRepo(t)
+	const contents = "{\"schema_version\":1}\n"
+	runRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
+	if err := os.MkdirAll(runRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(runRoot, "journal.json")
+	if err := os.WriteFile(journal, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(runRoot, ".lock")
+	original := RecoveryLeaseAcquire
+	t.Cleanup(func() { RecoveryLeaseAcquire = original })
+	calls := 0
+	RecoveryLeaseAcquire = func(path, command string) (io.Closer, error) {
+		calls++
+		if path != lockPath || command != "outflow run-on-staged" {
+			t.Errorf("RecoveryLeaseAcquire(%q, %q), want (%q, %q)", path, command, lockPath, "outflow run-on-staged")
+		}
+		return nil, errors.New("injected non-contention lease acquisition failure")
+	}
+	got, err := Recover(t.Context(), repo, false)
+	if calls != 1 {
+		t.Fatalf("lease acquisition calls = %d, want 1", calls)
+	}
+	if !errors.Is(err, ErrRecoveryRequired) || errors.Is(err, lockx.ErrHeld) {
+		t.Fatalf("Recover error = %v, want wrapped ErrRecoveryRequired without lock contention", err)
+	}
+	if !strings.Contains(err.Error(), "acquire transaction lease") || !strings.Contains(err.Error(), "injected non-contention lease acquisition failure") {
+		t.Fatalf("Recover error = %v, want the acquisition-failure diagnostic", err)
+	}
+	if got.SchemaVersion != JournalSchemaVersion || got.State != "required" || got.Journal != journal || got.Produced {
+		t.Fatalf("Recover result = %+v, want an unproduced required result for %q", got, journal)
+	}
+	if data, err := os.ReadFile(journal); err != nil || string(data) != contents {
+		t.Fatalf("acquisition failure changed the journal: %q %v", data, err)
+	}
+	if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("acquisition failure created a lock file: %v", err)
 	}
 }

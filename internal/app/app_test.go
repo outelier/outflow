@@ -36,6 +36,81 @@ func TestNewIdentifiesOutflow(t *testing.T) {
 	}
 }
 
+func TestOutflowAppImplementsUsagePolicy(t *testing.T) {
+	policy, ok := New("devel").(cli.UsagePolicy)
+	if !ok {
+		t.Fatal("New(\"devel\") does not implement cli.UsagePolicy")
+	}
+	const want = "Usage: outflow [global flags] <command> [args]"
+	if got := policy.Usage(); got != want {
+		t.Fatalf("Usage() = %q, want %q", got, want)
+	}
+}
+
+func TestOutflowAppImplementsJSONStreamPolicy(t *testing.T) {
+	policy, ok := New("devel").(cli.JSONStreamPolicy)
+	if !ok {
+		t.Fatal("New(\"devel\") does not implement cli.JSONStreamPolicy")
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"hooks run", []string{"hooks", "run"}, true},
+		{"hooks run with name", []string{"hooks", "run", "pre-commit"}, true},
+		{"hooks status", []string{"hooks", "status"}, false},
+		{"run-on-staged", []string{"run-on-staged"}, false},
+		{"init", []string{"init"}, false},
+		{"doctor", []string{"doctor"}, false},
+		{"config validate", []string{"config", "validate"}, false},
+		{"empty args", nil, false},
+		{"hooks only", []string{"hooks"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := policy.JSONStreamOnly(cli.Invocation{Args: tc.args}); got != tc.want {
+				t.Fatalf("JSONStreamOnly(%q) = %t, want %t", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOutflowConfigDiscoveryStageFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selected string
+	}{
+		{
+			name:     "non-mapping selected section is a resolution failure",
+			selected: "outflow: super-secret-token\n",
+		},
+		{
+			name:     "unknown field in selected mapping is a decode failure",
+			selected: "outflow:\n  version: 1\n  secret_extra: super-secret-token\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRepoFile(t, dir, "outelier.yaml", tc.selected)
+			writeRepoFile(t, dir, "out.yaml", "outflow:\n  version: 1\n")
+
+			result := runCLI(t, dir, "", "--json", "config", "validate")
+			if result.code != cli.ExitUsage {
+				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitUsage, result.out, result.err)
+			}
+			if result.out != usageEnvelope {
+				t.Fatalf("stdout = %q, want %q", result.out, usageEnvelope)
+			}
+			if result.err != "configuration error\n" {
+				t.Fatalf("stderr = %q, want the redacted configuration error", result.err)
+			}
+			if strings.Contains(result.out+result.err, "super-secret-token") {
+				t.Fatal("discovery failure disclosed the configuration value")
+			}
+		})
+	}
+}
+
 func TestRunRejectsUnknownProductCommand(t *testing.T) {
 	err := New("devel").Run(context.Background(), cli.Invocation{Args: []string{"unknown"}})
 	var usage *cli.UsageError

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,28 +220,26 @@ func TestRecoverStateExitMatrix(t *testing.T) {
 				args = append(args, "run-on-staged", "recover")
 				result := runCLI(t, dir, "", args...)
 				if state == "required" {
-					if result.code != cli.ExitRecovery || result.out != "" || result.err == "" {
+					if result.code != cli.ExitRecovery || result.err == "" {
 						t.Fatalf("required recovery = code %d out %q err %q", result.code, result.out, result.err)
 					}
-				} else {
-					if result.code != cli.ExitOK {
-						t.Fatalf("recovery = code %d out %q err %q", result.code, result.out, result.err)
-					}
-					var document struct {
-						SchemaVersion int    `json:"schema_version"`
-						State         string `json:"state"`
-						Journal       string `json:"journal"`
-					}
-					if err := json.Unmarshal([]byte(result.out), &document); err != nil {
-						t.Fatalf("recovery JSON = %q: %v", result.out, err)
-					}
-					wantJournal := ""
-					if state != "none" {
-						wantJournal = journalPath
-					}
-					if document.SchemaVersion != 1 || document.State != state || document.Journal != wantJournal {
-						t.Fatalf("recovery document = %+v, want state %q journal %q", document, state, wantJournal)
-					}
+				} else if result.code != cli.ExitOK {
+					t.Fatalf("recovery = code %d out %q err %q", result.code, result.out, result.err)
+				}
+				var document struct {
+					SchemaVersion int    `json:"schema_version"`
+					State         string `json:"state"`
+					Journal       string `json:"journal"`
+				}
+				if err := json.Unmarshal([]byte(result.out), &document); err != nil {
+					t.Fatalf("recovery JSON = %q: %v", result.out, err)
+				}
+				wantJournal := ""
+				if state != "none" {
+					wantJournal = journalPath
+				}
+				if document.SchemaVersion != 1 || document.State != state || document.Journal != wantJournal {
+					t.Fatalf("recovery document = %+v, want state %q journal %q", document, state, wantJournal)
 				}
 				if dryRun {
 					if _, err := os.Lstat(lockPath); !os.IsNotExist(err) {
@@ -317,12 +317,231 @@ func TestRecoverRealRechecksPreviewEvidence(t *testing.T) {
 	}
 	writeRepoFile(t, dir, "a.txt", "changed after preview\n")
 	real := runCLI(t, dir, "", "--json", "run-on-staged", "recover")
-	if real.code != cli.ExitRecovery || real.out != "" || real.err == "" {
+	if real.code != cli.ExitRecovery || real.err == "" {
 		t.Fatalf("real recovery after evidence change = code %d out %q err %q", real.code, real.out, real.err)
+	}
+	var document struct {
+		SchemaVersion int    `json:"schema_version"`
+		State         string `json:"state"`
+		Journal       string `json:"journal"`
+	}
+	if err := json.Unmarshal([]byte(real.out), &document); err != nil {
+		t.Fatalf("real recovery JSON = %q: %v", real.out, err)
+	}
+	if document.SchemaVersion != 1 || document.State != "required" || document.Journal != journalPath {
+		t.Fatalf("real recovery document = %+v, want required at %q", document, journalPath)
 	}
 	assertUnchanged(t, journalPath, journalBefore, journalPresent)
 	if got := readRepoFile(t, dir, "a.txt"); got != "changed after preview\n" {
 		t.Fatalf("real recovery applied the preview instead of rechecking: %q", got)
+	}
+}
+
+func TestOutflowRecoveryOutputShapes(t *testing.T) {
+	requiredResult := func(journal string) string {
+		data, err := json.Marshal(struct {
+			SchemaVersion int    `json:"schema_version"`
+			State         string `json:"state"`
+			Journal       string `json:"journal"`
+		}{1, "required", journal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data) + "\n"
+	}
+	regularJournal := func(t *testing.T, dir, contents string) string {
+		t.Helper()
+		root := repositoryGitPath(t, dir, ".outflow/run-on-staged")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		journal := filepath.Join(root, "journal.json")
+		if err := os.WriteFile(journal, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return journal
+	}
+	cases := []struct {
+		name               string
+		setup              func(t *testing.T, dir string) string
+		wantExit           int
+		wantStdout         func(journal string) string
+		wantStderrContains string
+	}{
+		{
+			name:       "no journal and no stranded transaction",
+			setup:      func(*testing.T, string) string { return "" },
+			wantExit:   cli.ExitOK,
+			wantStdout: func(string) string { return "{\"schema_version\":1,\"state\":\"none\",\"journal\":\"\"}\n" },
+		},
+		{
+			name: "evidence mismatch after successful preview",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				writeRepoFile(t, dir, "a.txt", "base\n")
+				runGit(t, dir, "add", "--", "a.txt")
+				beginRecoverFixture(t, dir, "shape-mismatch", []string{"a.txt"})
+				dry := runCLI(t, dir, "", "--json", "--dry-run", "run-on-staged", "recover")
+				if dry.code != cli.ExitOK || !strings.Contains(dry.out, `"state":"restored"`) {
+					t.Fatalf("preview recovery = code %d out %q err %q", dry.code, dry.out, dry.err)
+				}
+				writeRepoFile(t, dir, "a.txt", "foreign\n")
+				return repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+			},
+			wantExit:           cli.ExitRecovery,
+			wantStdout:         requiredResult,
+			wantStderrContains: "transaction recovery required",
+		},
+		{
+			name: "stranded transaction evidence without a journal",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				stranded := repositoryGitPath(t, dir, ".outflow/run-on-staged/txn/stranded")
+				if err := os.MkdirAll(stranded, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(stranded, "index.backup"), []byte("evidence\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return ""
+			},
+			wantExit:           cli.ExitRecovery,
+			wantStdout:         func(string) string { return recoveryRequiredEnvelope },
+			wantStderrContains: "transaction recovery required",
+		},
+		{
+			name: "unsafe metadata path",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				path := repositoryGitPath(t, dir, ".outflow")
+				if err := os.WriteFile(path, []byte("not a directory\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return ""
+			},
+			wantExit:           cli.ExitRecovery,
+			wantStdout:         func(string) string { return recoveryRequiredEnvelope },
+			wantStderrContains: "transaction recovery required",
+		},
+		{
+			name: "unsafe lease path",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				journal := regularJournal(t, dir, "{\"schema_version\":1}\n")
+				if err := os.Mkdir(filepath.Join(filepath.Dir(journal), ".lock"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return ""
+			},
+			wantExit:           cli.ExitRecovery,
+			wantStdout:         func(string) string { return recoveryRequiredEnvelope },
+			wantStderrContains: "transaction recovery required",
+		},
+		{
+			name: "non-regular journal",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+				if err := os.MkdirAll(journal, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return ""
+			},
+			wantExit:           cli.ExitRecovery,
+			wantStdout:         func(string) string { return recoveryRequiredEnvelope },
+			wantStderrContains: "transaction recovery required",
+		},
+		{
+			name: "unsupported journal",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				regularJournal(t, dir, "{\"schema_version\":2}\n")
+				return ""
+			},
+			wantExit:           cli.ExitRecovery,
+			wantStdout:         func(string) string { return recoveryRequiredEnvelope },
+			wantStderrContains: "transaction recovery required",
+		},
+		{
+			name: "non-contention lease acquisition failure",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				const contents = "{\"schema_version\":1}\n"
+				journal := regularJournal(t, dir, contents)
+				lockPath := filepath.Join(filepath.Dir(journal), ".lock")
+				original := txn.RecoveryLeaseAcquire
+				called := false
+				txn.RecoveryLeaseAcquire = func(path, command string) (io.Closer, error) {
+					called = true
+					if path != lockPath || command != "outflow run-on-staged" {
+						t.Errorf("RecoveryLeaseAcquire(%q, %q), want (%q, %q)", path, command, lockPath, "outflow run-on-staged")
+					}
+					return nil, errors.New("injected non-contention lease acquisition failure")
+				}
+				t.Cleanup(func() {
+					txn.RecoveryLeaseAcquire = original
+					if !called {
+						t.Error("recovery lease acquisition seam was not called")
+					}
+					if got, err := os.ReadFile(journal); err != nil || string(got) != contents {
+						t.Errorf("recovery lease failure changed the journal: %q %v", got, err)
+					}
+					if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("recovery lease failure created a lock file: %v", err)
+					}
+				})
+				return ""
+			},
+			wantExit:           cli.ExitRecovery,
+			wantStdout:         func(string) string { return recoveryRequiredEnvelope },
+			wantStderrContains: "acquire transaction lease (wait for the holder; do not remove the lock): injected non-contention lease acquisition failure",
+		},
+		{
+			name: "held lease",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				beginRecoverFixture(t, dir, "shape-held", nil)
+				journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+				holdTestLock(t, filepath.Join(filepath.Dir(journal), ".lock"), "outflow run-on-staged")
+				return ""
+			},
+			wantExit:           cli.ExitLock,
+			wantStdout:         func(string) string { return lockHeldEnvelope },
+			wantStderrContains: "lock is held",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initRepository(t)
+			journal := tc.setup(t, dir)
+			wantStdout := tc.wantStdout(journal)
+			result := runCLI(t, dir, "", "--json", "run-on-staged", "recover")
+			if result.code != tc.wantExit {
+				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, tc.wantExit, result.out, result.err)
+			}
+			if result.out != wantStdout {
+				t.Fatalf("stdout = %q, want %q", result.out, wantStdout)
+			}
+			if tc.wantStderrContains == "" {
+				if result.err != "" {
+					t.Fatalf("stderr = %q, want empty", result.err)
+				}
+			} else if !strings.Contains(result.err, tc.wantStderrContains) {
+				t.Fatalf("stderr = %q, want diagnostic containing %q", result.err, tc.wantStderrContains)
+			}
+			if !strings.HasSuffix(result.out, "\n") {
+				t.Fatalf("stdout = %q, want a newline-terminated JSON value", result.out)
+			}
+			decoder := json.NewDecoder(strings.NewReader(result.out))
+			var value any
+			if err := decoder.Decode(&value); err != nil {
+				t.Fatalf("stdout = %q is not JSON: %v", result.out, err)
+			}
+			var extra any
+			if err := decoder.Decode(&extra); err != io.EOF {
+				t.Fatalf("stdout = %q contains more than one JSON value: %v", result.out, err)
+			}
+		})
 	}
 }
 

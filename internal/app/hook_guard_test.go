@@ -353,6 +353,22 @@ func TestRunOnStagedRequiresOwnedPathLimitedHooks(t *testing.T) {
 	if !strings.Contains(result.err, "owned pre-commit and post-commit") {
 		t.Fatalf("stderr = %q", result.err)
 	}
+
+	t.Run("held hook-store lease exits lock", func(t *testing.T) {
+		dir, repo := recoveryRepository(t)
+		prepareTemporaryCommitIndex(t, repo)
+		lockPath := filepath.Join(repo.GitDir, ".outflow", ".lock")
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		holdTestLock(t, lockPath, "outflow hooks")
+		configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\n")
+
+		result := runCLI(t, dir, configPath, "run-on-staged")
+		if result.code != cli.ExitLock {
+			t.Fatalf("exit = %d, want %d (%s)", result.code, cli.ExitLock, result.err)
+		}
+	})
 }
 
 func TestRequirePathLimitedHooksDecisionCoverage(t *testing.T) {

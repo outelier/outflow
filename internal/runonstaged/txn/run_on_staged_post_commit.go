@@ -18,6 +18,10 @@ import (
 // refusal path without relying on platform-specific write permissions.
 var writePostCommitJournal = persistJournal
 
+// RecoveryLeaseAcquire is the recovery lease-acquisition seam. Production uses
+// lockx.Acquire; tests may substitute a deterministic non-contention failure.
+var RecoveryLeaseAcquire = lockx.Acquire
+
 func indexModes(entries map[string]IndexEntry) map[string]string {
 	modes := make(map[string]string, len(entries))
 	for path, entry := range entries {
@@ -167,7 +171,7 @@ func requireRegularJournal(path string, info os.FileInfo, err error) error {
 }
 
 func (t *Transaction) acquireJournalLease() error {
-	lease, err := lockx.Acquire(filepath.Join(filepath.Dir(t.journalPath), ".lock"), "outflow run-on-staged")
+	lease, err := RecoveryLeaseAcquire(filepath.Join(filepath.Dir(t.journalPath), ".lock"), "outflow run-on-staged")
 	if err != nil {
 		if errors.Is(err, lockx.ErrHeld) {
 			return fmt.Errorf("acquire transaction lease (wait for the holder; do not remove the lock): %w", err)

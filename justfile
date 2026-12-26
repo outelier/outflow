@@ -1,5 +1,5 @@
 # Recipes use Go commands so they run on all six native targets.
-core_ref := env("CORE_COVERGATE_REF", "v0.1.1")
+core_ref := env("CORE_COVERGATE_REF", "v0.1.2")
 
 build:
     go build ./...

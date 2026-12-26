@@ -27,7 +27,7 @@ func TestCIWorkflowUsesStableMajorWorkflowAliasAndExactCoreModulePin(t *testing.
 		t.Fatalf("caller uses = %v, want one job-level %s", matches, ref)
 	}
 	ci := read(".github/workflows/ci.yml")
-	for _, line := range []string{`go-version: "1.27.5"`, "core-ref: v0.1.1", "contents: read"} {
+	for _, line := range []string{`go-version: "1.27.5"`, "core-ref: v0.1.2", "contents: read"} {
 		if !strings.Contains(ci, line) {
 			t.Errorf("caller is missing %q", line)
 		}
@@ -44,7 +44,11 @@ func TestCIWorkflowUsesStableMajorWorkflowAliasAndExactCoreModulePin(t *testing.
 		}
 	}
 	mod := read("go.mod")
-	if !regexp.MustCompile(`(?m)^(?:require[ \t]+|[ \t]+)github\.com/outelier/core[ \t]+v0\.1\.1[ \t]*$`).MatchString(mod) || regexp.MustCompile(`(?m)^\s*replace\b`).MatchString(mod) {
-		t.Fatalf("go.mod must pin github.com/outelier/core v0.1.1 without replace: %s", mod)
+	if !regexp.MustCompile(`(?m)^(?:require[ \t]+|[ \t]+)github\.com/outelier/core[ \t]+v0\.1\.2[ \t]*$`).MatchString(mod) || regexp.MustCompile(`(?m)^\s*replace\b`).MatchString(mod) {
+		t.Fatalf("go.mod must pin github.com/outelier/core v0.1.2 without replace: %s", mod)
+	}
+	justfile := read("justfile")
+	if !strings.Contains(justfile, `core_ref := env("CORE_COVERGATE_REF", "v0.1.2")`) {
+		t.Fatalf("justfile must default the coverage Core ref to v0.1.2 with its CORE_COVERGATE_REF override: %s", justfile)
 	}
 }

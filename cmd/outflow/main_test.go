@@ -73,6 +73,95 @@ func TestBinaryPrintsBareVersion(t *testing.T) {
 	}
 }
 
+func TestOutflowBuiltBinaryWiring(t *testing.T) {
+	binary := buildTestBinary(t)
+	helper := os.Args[0]
+
+	t.Run("bare json requires a command", func(t *testing.T) {
+		code, stdout, stderr := runBinaryWithStdin(t, binary, "", nil, "--json")
+		if code != cli.ExitUsage || stdout != usageEnvelope || stderr == "" {
+			t.Fatalf("bare json = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("help stays plain text with json", func(t *testing.T) {
+		code, stdout, stderr := runBinaryWithStdin(t, binary, "", nil, "--json", "--help")
+		const wantPrefix = "Usage: outflow [global flags] <command> [args]\n\nGlobal flags:"
+		if code != cli.ExitOK || !strings.HasPrefix(stdout, wantPrefix) || stderr != "" {
+			t.Fatalf("help = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("version stays plain text with json", func(t *testing.T) {
+		code, stdout, stderr := runBinaryWithStdin(t, binary, "", nil, "--json", "--version")
+		if code != cli.ExitOK || stdout != "devel\n" || stderr != "" {
+			t.Fatalf("version = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("pre-dispatch parse failure emits usage envelope", func(t *testing.T) {
+		code, stdout, stderr := runBinaryWithStdin(t, binary, "", nil, "--json", "--cwd")
+		if code != cli.ExitUsage || stdout != usageEnvelope || stderr == "" {
+			t.Fatalf("parse failure = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("pre-dispatch invalid cwd emits usage envelope", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := filepath.Join(dir, "missing")
+		code, stdout, stderr := runBinaryWithStdin(t, binary, "", nil, "--json", "--cwd", missing, "hooks", "run", "pre-commit")
+		if code != cli.ExitUsage || stdout != usageEnvelope || stderr == "" {
+			t.Fatalf("invalid cwd = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("native hook retains its own streams and exit", func(t *testing.T) {
+		dir := nativeRepository(t)
+		writeNativeConfig(t, dir, map[string][][]string{
+			"pre-commit": {nativeHelperCommand(helper, "streams", "native-out\n", "native-err\n", "7")},
+		})
+		code, stdout, stderr := runBinaryEnv(t, binary, dir, []string{nativeHelperEnv + "=1", "OUTFLOW_SKIP_HOOKS=0"}, nil,
+			"--", "hooks", "run", "pre-commit")
+		if code != 7 || stdout != "native-out\n" || stderr != "native-err\n" {
+			t.Fatalf("native hook = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("dispatched hooks run json child failure is stream-only", func(t *testing.T) {
+		dir := nativeRepository(t)
+		writeNativeConfig(t, dir, map[string][][]string{
+			"pre-commit": {nativeHelperCommand(helper, "streams", "child-out\n", "child-err\n", "7")},
+		})
+		code, stdout, stderr := runBinaryEnv(t, binary, dir, []string{nativeHelperEnv + "=1"}, nil,
+			"--cwd", dir, "--json", "hooks", "run", "pre-commit")
+		if code != cli.ExitError || stdout != "" {
+			t.Fatalf("hooks run child failure = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+		for _, want := range []struct {
+			text  string
+			count int
+		}{
+			{"child-out\n", 1},
+			{"child-err\n", 1},
+			{"command exited with status 7", 1},
+		} {
+			if got := strings.Count(stderr, want.text); got != want.count {
+				t.Fatalf("stderr = %q: %q count = %d, want %d", stderr, want.text, got, want.count)
+			}
+		}
+	})
+	t.Run("dispatched hooks run json invalid hook name is stream-only", func(t *testing.T) {
+		dir := nativeRepository(t)
+		writeNativeConfig(t, dir, map[string][][]string{"pre-commit": {}})
+		code, stdout, stderr := runBinary(t, binary, dir, "--json", "hooks", "run", "bogus")
+		if code != cli.ExitUsage || stdout != "" || !strings.Contains(stderr, "invalid hook name") || strings.Contains(stderr, "schema_version") {
+			t.Fatalf("invalid hook name = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("dispatched hooks run json invalid configuration is stream-only", func(t *testing.T) {
+		dir := nativeRepository(t)
+		writeBinaryFile(t, dir, "outflow.yaml", "version: [\n")
+		code, stdout, stderr := runBinary(t, binary, dir, "--json", "hooks", "run", "pre-commit")
+		if code != cli.ExitUsage || stdout != "" || !strings.Contains(stderr, "configuration error") || strings.Contains(stderr, "schema_version") {
+			t.Fatalf("invalid configuration = exit %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
+}
+
 func TestBinaryHookRunJSONFailureModes(t *testing.T) {
 	binary := buildTestBinary(t)
 	t.Run("invalid hook name", func(t *testing.T) {
@@ -264,7 +353,7 @@ func TestBinaryRecoverCommittedJournalIndexRole(t *testing.T) {
 	}
 }
 
-func TestBinaryRecoverJSONPreservesRefusal(t *testing.T) {
+func TestBinaryRecoverJSONUnsupportedJournalEmitsEnvelope(t *testing.T) {
 	dir := t.TempDir()
 	gitCommand(t, dir, "init", "--quiet")
 	const evidence = `{"schema_version":1,"phase":"unrecognized"}`
@@ -276,16 +365,8 @@ func TestBinaryRecoverJSONPreservesRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, stdout, stderr := runBinary(t, buildTestBinary(t), dir, "run-on-staged", "recover", "--dry-run", "--json")
-	if code != cli.ExitRecovery || !strings.Contains(stderr, "unsupported journal phase") {
-		t.Fatalf("recover exit = %d, stderr = %q", code, stderr)
-	}
-	var wire struct {
-		SchemaVersion int    `json:"schema_version"`
-		State         string `json:"state"`
-		Journal       string `json:"journal"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &wire); err != nil || wire.State != "required" || wire.SchemaVersion != 1 || filepath.Base(wire.Journal) != "journal.json" {
-		t.Fatalf("recover JSON = %q, error: %v", stdout, err)
+	if code != cli.ExitRecovery || stdout != recoveryRequiredEnvelope || !strings.Contains(stderr, "unsupported journal phase") {
+		t.Fatalf("recover = exit %d stdout %q stderr %q", code, stdout, stderr)
 	}
 	if data, err := os.ReadFile(journal); err != nil || string(data) != evidence {
 		t.Fatalf("dry run changed journal: %q %v", data, err)
@@ -488,57 +569,36 @@ func TestBinaryRunOnStagedTextSuccessAndQuiet(t *testing.T) {
 	}
 }
 
-func TestCommandOutputWritesBufferedRunOnStagedSummary(t *testing.T) {
-	sentinel := errors.New("task failed")
-	var stdout bytes.Buffer
-	product := &commandOutput{App: summaryApp{output: "{\"schema_version\":1}\n", err: sentinel}, stdout: &stdout}
-	err := product.Run(context.Background(), cli.Invocation{JSON: true, Args: []string{"run-on-staged"}, Streams: cli.Streams{Out: io.Discard}})
-	if !errors.Is(err, sentinel) || stdout.String() != "{\"schema_version\":1}\n" || !product.streamed {
-		t.Fatalf("run = %v, stdout = %q, streamed = %v", err, stdout.String(), product.streamed)
-	}
-}
-
-func TestCommandOutputKeepsEmptyPreflightSummary(t *testing.T) {
-	sentinel := errors.New("recovery required")
-	var stdout bytes.Buffer
-	product := &commandOutput{App: summaryApp{err: sentinel}, stdout: &stdout}
-	err := product.Run(context.Background(), cli.Invocation{JSON: true, Args: []string{"run-on-staged"}, Streams: cli.Streams{Out: io.Discard}})
-	if !errors.Is(err, sentinel) || stdout.Len() != 0 {
-		t.Fatalf("run = %v, stdout = %q", err, stdout.String())
-	}
-}
-
-func TestCommandOutputWriteHonorsStreamed(t *testing.T) {
-	var stdout bytes.Buffer
-	product := &commandOutput{App: summaryApp{}, stdout: &stdout, streamed: true}
-	if n, err := product.Write([]byte("suppressed")); n != len("suppressed") || err != nil || stdout.Len() != 0 {
-		t.Fatalf("streamed write = %d %v %q", n, err, stdout.String())
-	}
-	product.streamed = false
-	if n, err := product.Write([]byte("written")); n != len("written") || err != nil || stdout.String() != "written" {
-		t.Fatalf("ordinary write = %d %v %q", n, err, stdout.String())
-	}
-}
-
-func TestCommandOutputRunRetainsHooksStreamBehavior(t *testing.T) {
-	var stdout bytes.Buffer
-	product := &commandOutput{App: summaryApp{}, stdout: &stdout}
-	if err := product.Run(context.Background(), cli.Invocation{JSON: true, Args: []string{"hooks", "run"}, Streams: cli.Streams{Out: io.Discard}}); err != nil || !product.streamed {
-		t.Fatalf("hooks run = %v, streamed = %v", err, product.streamed)
-	}
-	product = &commandOutput{App: summaryApp{}, stdout: &stdout}
-	if err := product.Run(context.Background(), cli.Invocation{JSON: true, Args: []string{"hooks", "status"}, Streams: cli.Streams{Out: io.Discard}}); err != nil || product.streamed {
-		t.Fatalf("hooks status = %v, streamed = %v", err, product.streamed)
-	}
-}
-
-func TestCommandOutputSurfacesBufferedWriteFailure(t *testing.T) {
-	writeErr := errors.New("write failed")
-	product := &commandOutput{App: summaryApp{output: "{}\n"}, stdout: failingWriter{err: writeErr}}
-	err := product.Run(context.Background(), cli.Invocation{JSON: true, Args: []string{"run-on-staged"}, Streams: cli.Streams{Out: io.Discard}})
-	if !errors.Is(err, writeErr) {
-		t.Fatalf("run = %v, want write failure", err)
-	}
+func TestCoreJSONBoundaryResultPreservationAndStreamOnly(t *testing.T) {
+	ctx := context.Background()
+	t.Run("preserves a valid result on failure", func(t *testing.T) {
+		app := summaryApp{output: "{\"schema_version\":1,\"state\":\"required\"}", err: errors.New("recovery required")}
+		var out, errOut bytes.Buffer
+		code := cli.Run(ctx, []string{"--json", "run-on-staged"}, cli.Streams{Out: &out, Err: &errOut}, app)
+		if code != cli.ExitError || out.String() != "{\"schema_version\":1,\"state\":\"required\"}\n" || !strings.Contains(errOut.String(), "recovery required") {
+			t.Fatalf("result on failure = exit %d stdout %q stderr %q", code, out.String(), errOut.String())
+		}
+	})
+	t.Run("success with no value emits null", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		code := cli.Run(ctx, []string{"--json", "run-on-staged"}, cli.Streams{Out: &out, Err: &errOut}, summaryApp{})
+		if code != cli.ExitOK || out.String() != "null\n" || errOut.Len() != 0 {
+			t.Fatalf("no-value success = exit %d stdout %q stderr %q", code, out.String(), errOut.String())
+		}
+	})
+	t.Run("stream-only dispatched failure suppresses the envelope", func(t *testing.T) {
+		app := streamPolicyApp{
+			summaryApp: summaryApp{err: &cli.UsageError{Err: errors.New("invalid hook name")}},
+			streamOnly: func(inv cli.Invocation) bool {
+				return len(inv.Args) >= 2 && inv.Args[0] == "hooks" && inv.Args[1] == "run"
+			},
+		}
+		var out, errOut bytes.Buffer
+		code := cli.Run(ctx, []string{"--json", "hooks", "run", "bogus"}, cli.Streams{Out: &out, Err: &errOut}, app)
+		if code != cli.ExitUsage || out.Len() != 0 || !strings.Contains(errOut.String(), "invalid hook name") {
+			t.Fatalf("stream-only failure = exit %d stdout %q stderr %q", code, out.String(), errOut.String())
+		}
+	})
 }
 
 type summaryApp struct {
@@ -563,9 +623,12 @@ func (a summaryApp) Run(_ context.Context, inv cli.Invocation) error {
 	return a.err
 }
 
-type failingWriter struct{ err error }
+type streamPolicyApp struct {
+	summaryApp
+	streamOnly func(cli.Invocation) bool
+}
 
-func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+func (a streamPolicyApp) JSONStreamOnly(inv cli.Invocation) bool { return a.streamOnly(inv) }
 
 func writeRunOnStagedConfig(t *testing.T, dir, commands string) {
 	t.Helper()
@@ -625,6 +688,28 @@ func runBinary(t *testing.T, binary, dir string, args ...string) (int, string, s
 	t.Helper()
 	argv := append([]string{"--cwd", dir}, args...)
 	cmd := exec.CommandContext(t.Context(), binary, argv...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	code := 0
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return code, stdout.String(), stderr.String()
+}
+
+func runBinaryEnv(t *testing.T, binary, dir string, env []string, stdin []byte, args ...string) (int, string, string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), binary, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(), env...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
@@ -700,6 +785,10 @@ func TestNativeHookHelper(t *testing.T) {
 		os.Exit(97)
 	case "code":
 		code, err := strconv.Atoi(args[1])
+		helperFail(err)
+		os.Exit(code)
+	case "streams":
+		code, err := nativeStreamsCommand(args[1:])
 		helperFail(err)
 		os.Exit(code)
 	default:
@@ -781,6 +870,20 @@ func nativeCountCommand(args []string) error {
 		return err
 	}
 	return os.WriteFile(args[0], []byte(strconv.Itoa(len(input))), 0o600)
+}
+
+func nativeStreamsCommand(args []string) (int, error) {
+	if len(args) != 3 {
+		return 0, errors.New("streams requires stdout, stderr, and exit code")
+	}
+	if _, err := io.WriteString(os.Stdout, args[0]); err != nil {
+		return 0, err
+	}
+	if _, err := io.WriteString(os.Stderr, args[1]); err != nil {
+		return 0, err
+	}
+	code, err := strconv.Atoi(args[2])
+	return code, err
 }
 
 func helperFail(err error) {
@@ -1802,23 +1905,24 @@ func TestBinaryDoctorJSONFailureEnvelope(t *testing.T) {
 	})
 }
 
-func TestWriteJSONErrorFixedEnvelopes(t *testing.T) {
+func TestCoreJSONBoundaryFixedErrorEnvelopes(t *testing.T) {
 	cases := []struct {
 		name string
+		err  error
 		code int
 		want string
 	}{
-		{"operational", cli.ExitError, `{"schema_version":1,"error":{"kind":"operational","message":"command failed"}}` + "\n"},
-		{"usage", cli.ExitUsage, usageEnvelope},
-		{"recovery", cli.ExitRecovery, recoveryRequiredEnvelope},
-		{"lock", cli.ExitLock, lockHeldEnvelope},
+		{"operational", errors.New("boom"), cli.ExitError, `{"schema_version":1,"error":{"kind":"operational","message":"command failed"}}` + "\n"},
+		{"usage", &cli.UsageError{Err: errors.New("bad usage")}, cli.ExitUsage, usageEnvelope},
+		{"recovery", &cli.RecoveryError{Err: errors.New("recovery required")}, cli.ExitRecovery, recoveryRequiredEnvelope},
+		{"lock", errors.Join(lockx.ErrHeld, errors.New("held")), cli.ExitLock, lockHeldEnvelope},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var out bytes.Buffer
-			writeJSONError(&out, tc.code)
-			if out.String() != tc.want {
-				t.Fatalf("envelope = %q, want %q", out.String(), tc.want)
+			var out, errOut bytes.Buffer
+			code := cli.Run(context.Background(), []string{"--json", "run-on-staged"}, cli.Streams{Out: &out, Err: &errOut}, summaryApp{err: tc.err})
+			if code != tc.code || out.String() != tc.want || errOut.Len() == 0 {
+				t.Fatalf("envelope = exit %d stdout %q stderr %q, want exit %d stdout %q", code, out.String(), errOut.String(), tc.code, tc.want)
 			}
 		})
 	}
@@ -1833,7 +1937,7 @@ func TestBinaryJSONErrorsBeforeResult(t *testing.T) {
 		code int
 		want string
 	}{
-		{"malformed global flag", []string{"--cwd", "--json"}, cli.ExitUsage, `{"schema_version":1,"error":{"kind":"usage","message":"invalid command usage"}}` + "\n"},
+		{"malformed global flag", []string{"--cwd", "--json"}, cli.ExitUsage, ""},
 		{"invalid working directory", []string{"--json", "--cwd", filepath.Join(dir, "missing"), "run-on-staged"}, cli.ExitUsage, `{"schema_version":1,"error":{"kind":"usage","message":"invalid command usage"}}` + "\n"},
 		{"repository discovery", []string{"run-on-staged", "recover", "--json"}, cli.ExitError, `{"schema_version":1,"error":{"kind":"operational","message":"command failed"}}` + "\n"},
 		{"end of global flags", []string{"--", "--json"}, cli.ExitUsage, ""},

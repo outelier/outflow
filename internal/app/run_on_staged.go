@@ -126,12 +126,6 @@ func writeRunOnStagedSummary(inv cli.Invocation, summary runonstaged.Summary) er
 		Restaged:      append([]string{}, summary.Restaged...),
 		RolledBack:    summary.RolledBack,
 	}
-	if inv.JSON {
-		return json.NewEncoder(inv.Streams.Out).Encode(view)
-	}
-	if inv.Quiet {
-		return nil
-	}
 	if inv.Verbose {
 		var diagnostics bytes.Buffer
 		for _, task := range view.Tasks {
@@ -140,6 +134,12 @@ func writeRunOnStagedSummary(inv cli.Invocation, summary runonstaged.Summary) er
 		if _, err := io.Copy(inv.Streams.Err, &diagnostics); err != nil {
 			return err
 		}
+	}
+	if inv.JSON {
+		return json.NewEncoder(inv.Streams.Out).Encode(view)
+	}
+	if inv.Quiet {
+		return nil
 	}
 	var output bytes.Buffer
 	_, _ = fmt.Fprintf(&output, "files: %d\n", len(view.Files))

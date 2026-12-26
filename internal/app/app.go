@@ -49,6 +49,12 @@ func (a *App) Version() string { return a.version }
 
 func (a *App) ConfigStem() string { return "outflow" }
 
+func (a *App) Usage() string { return "Usage: outflow [global flags] <command> [args]" }
+
+func (a *App) JSONStreamOnly(inv cli.Invocation) bool {
+	return len(inv.Args) >= 2 && inv.Args[0] == "hooks" && inv.Args[1] == "run"
+}
+
 func (a *App) StarterConfig() []byte { return config.Starter() }
 
 func (a *App) ValidateConfig(section []byte, workDir string) error {

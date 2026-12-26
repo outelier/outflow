@@ -40,5 +40,8 @@ func JSON(ctx context.Context, repo gitx.Repository, dryRun bool, out io.Writer)
 	if errors.Is(err, lockx.ErrHeld) {
 		return err
 	}
+	if !result.Produced {
+		return err
+	}
 	return errors.Join(err, json.NewEncoder(out).Encode(result))
 }
