@@ -259,14 +259,14 @@ func TestBeginRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("non-lock lease failure", func(t *testing.T) {
+	t.Run("directory lock path", func(t *testing.T) {
 		_, repo := testRepo(t)
 		runOnStagedRoot := filepath.Join(repo.GitDir, ".outflow", "run-on-staged")
 		if err := os.MkdirAll(filepath.Join(runOnStagedRoot, ".lock"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		_, err := Begin(ctx, repo, "directory-lock")
-		requirePlainFailure(t, err, "")
+		requireRecovery(t, err, "not a regular file")
 		if _, err := os.Lstat(filepath.Join(runOnStagedRoot, "journal.json")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("failed lease acquisition wrote a journal: %v", err)
 		}

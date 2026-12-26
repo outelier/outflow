@@ -5,17 +5,22 @@ package txn
 // never modify a redirect target, a stranded transaction, or a Git lock.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/outelier/core/gitx"
+	"github.com/outelier/core/lockx"
 )
 
 func metadataRoots(t *testing.T, repo gitx.Repository) (string, string) {
@@ -162,6 +167,424 @@ func TestBeginRefusesStrandedTransactionWithDifferentRunID(t *testing.T) {
 	if _, err := os.Lstat(runOnStagedRoot); err != nil {
 		t.Fatalf("physical outflow directory changed: %v", err)
 	}
+}
+
+type metadataModeInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (info metadataModeInfo) Mode() os.FileMode { return info.mode }
+
+func injectMetadataMode(t *testing.T, path string, mode os.FileMode) func() {
+	t.Helper()
+	called := false
+	restore := replaceSeam(&lstatMetadataFileFn, func(candidate string) (os.FileInfo, error) {
+		if candidate != path {
+			return nil, fmt.Errorf("admitMetadataFile inspected %q, want %q", candidate, path)
+		}
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			return nil, err
+		}
+		called = true
+		return metadataModeInfo{FileInfo: info, mode: mode}, nil
+	})
+	return func() {
+		restore()
+		if !called {
+			t.Errorf("metadata inspection seam was not called for %q", path)
+		}
+	}
+}
+
+type unsafeTransactionLockFixture struct {
+	repo        gitx.Repository
+	runRoot     string
+	txnRoot     string
+	lockPath    string
+	indexPath   string
+	indexBefore []byte
+	safePath    string
+	safeBefore  []byte
+	safeMode    os.FileMode
+}
+
+func newUnsafeTransactionLockFixture(t *testing.T) unsafeTransactionLockFixture {
+	t.Helper()
+	root, repo := testRepo(t)
+	writeTestFile(t, root, "a.txt", "a\n")
+	stage(t, repo, "a.txt")
+	runRoot, txnRoot := metadataRoots(t, repo)
+	if err := os.MkdirAll(runRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(txnRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	safePath := filepath.Join(runRoot, "safe-metadata.txt")
+	safeBytes := []byte("safe metadata\n")
+	if err := os.WriteFile(safePath, safeBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	safeInfo, err := os.Lstat(safePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBefore, err := os.ReadFile(repo.IndexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return unsafeTransactionLockFixture{
+		repo:        repo,
+		runRoot:     runRoot,
+		txnRoot:     txnRoot,
+		lockPath:    filepath.Join(runRoot, ".lock"),
+		indexPath:   repo.IndexPath,
+		indexBefore: indexBefore,
+		safePath:    safePath,
+		safeBefore:  safeBytes,
+		safeMode:    safeInfo.Mode(),
+	}
+}
+
+func (f unsafeTransactionLockFixture) requireUnchanged(t *testing.T) {
+	t.Helper()
+	requireNoPath(t, filepath.Join(f.runRoot, "journal.json"))
+	entries, err := os.ReadDir(f.txnRoot)
+	if err != nil {
+		t.Fatalf("read transaction directory: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("transaction directory entries = %v, want none", entries)
+	}
+	index, err := os.ReadFile(f.indexPath)
+	if err != nil || !bytes.Equal(index, f.indexBefore) {
+		t.Fatalf("effective index bytes changed: %q, %v", index, err)
+	}
+	safe, err := os.ReadFile(f.safePath)
+	if err != nil || !bytes.Equal(safe, f.safeBefore) {
+		t.Fatalf("safe metadata bytes = %q, %v; want unchanged", safe, err)
+	}
+	safeInfo, err := os.Lstat(f.safePath)
+	if err != nil || safeInfo.Mode() != f.safeMode {
+		t.Fatalf("safe metadata mode = %v, %v; want %v", safeInfo, err, f.safeMode)
+	}
+	runInfo, err := os.Lstat(f.runRoot)
+	if err != nil || !runInfo.IsDir() {
+		t.Fatalf("metadata root = %v, %v; want unchanged directory", runInfo, err)
+	}
+}
+
+func requireUnsafeLockRecovery(t *testing.T, err error, cause string) {
+	t.Helper()
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("Begin error = %v, want ErrRecoveryRequired", err)
+	}
+	if errors.Is(err, lockx.ErrHeld) {
+		t.Fatalf("Begin error = %v, must not map to lock contention exit 4", err)
+	}
+	if cause != "" && !strings.Contains(err.Error(), cause) {
+		t.Fatalf("Begin error = %v, want %q", err, cause)
+	}
+}
+
+const (
+	transactionLockHolderPathEnv    = "OUTFLOW_TEST_TRANSACTION_LOCK_PATH"
+	transactionLockHolderCommandEnv = "OUTFLOW_TEST_TRANSACTION_LOCK_COMMAND"
+)
+
+func TestTransactionLockHolderHelper(t *testing.T) {
+	path := os.Getenv(transactionLockHolderPathEnv)
+	if path == "" {
+		return
+	}
+	lease, err := lockx.Acquire(path, os.Getenv(transactionLockHolderCommandEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lease.Close() }()
+	if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
+func holdTransactionLock(t *testing.T, path, command string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTransactionLockHolderHelper$")
+	cmd.Env = append(os.Environ(), transactionLockHolderPathEnv+"="+path, transactionLockHolderCommandEnv+"="+command)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "ready" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("lock holder readiness = %q, %v", line, err)
+	}
+	t.Cleanup(func() {
+		if err := stdin.Close(); err != nil {
+			t.Errorf("close lock holder stdin: %v", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("wait for lock holder: %v", err)
+		}
+	})
+}
+
+func TestBeginRefusesUnsafeTransactionLock(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("symlink", func(t *testing.T) {
+		f := newUnsafeTransactionLockFixture(t)
+		target := filepath.Join(f.runRoot, "lock-target")
+		targetBytes := []byte("foreign lock target\n")
+		if err := os.WriteFile(target, targetBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		native := true
+		if err := os.Symlink(target, f.lockPath); err != nil {
+			native = false
+			t.Logf("symlink unavailable; using deterministic inspection fault: %v", err)
+			if err := os.WriteFile(f.lockPath, targetBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			defer injectMetadataMode(t, f.lockPath, os.ModeSymlink)()
+		}
+		_, err := Begin(ctx, f.repo, "unsafe-lock-symlink")
+		requireUnsafeLockRecovery(t, err, "not a regular file")
+		if native {
+			info, err := os.Lstat(f.lockPath)
+			if err != nil {
+				t.Fatalf("lock symlink was removed: %v", err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("lock path mode = %v, want symlink retained", info.Mode())
+			}
+			link, err := os.Readlink(f.lockPath)
+			if err != nil || link != target {
+				t.Fatalf("lock symlink target = %q, %v; want %q", link, err, target)
+			}
+		} else {
+			got, err := os.ReadFile(f.lockPath)
+			if err != nil || !bytes.Equal(got, targetBytes) {
+				t.Fatalf("lock target bytes = %q, %v; want unchanged", got, err)
+			}
+		}
+		if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, targetBytes) {
+			t.Fatalf("lock target file = %q, %v; want unchanged", got, err)
+		}
+		f.requireUnchanged(t)
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		f := newUnsafeTransactionLockFixture(t)
+		if err := os.Mkdir(f.lockPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		inner := filepath.Join(f.lockPath, "foreign.txt")
+		innerBytes := []byte("foreign directory target\n")
+		if err := os.WriteFile(inner, innerBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Begin(ctx, f.repo, "unsafe-lock-directory")
+		requireUnsafeLockRecovery(t, err, "not a regular file")
+		info, err := os.Lstat(f.lockPath)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("lock directory = %v, %v; want directory retained", info, err)
+		}
+		if got, err := os.ReadFile(inner); err != nil || !bytes.Equal(got, innerBytes) {
+			t.Fatalf("lock directory contents = %q, %v; want unchanged", got, err)
+		}
+		f.requireUnchanged(t)
+	})
+
+	t.Run("non_regular", func(t *testing.T) {
+		f := newUnsafeTransactionLockFixture(t)
+		fallbackBytes := []byte("foreign non-regular target\n")
+		native := false
+		if runtime.GOOS != "windows" {
+			if output, err := exec.CommandContext(t.Context(), "mkfifo", f.lockPath).CombinedOutput(); err == nil {
+				native = true
+			} else {
+				t.Logf("mkfifo unavailable; using deterministic inspection fault: %v (%s)", err, output)
+			}
+		} else {
+			t.Logf("named pipe files unavailable; using deterministic inspection fault")
+		}
+		if native {
+			info, err := os.Lstat(f.lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().IsRegular() || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				t.Fatalf("FIFO lock mode = %v, want a non-regular target", info.Mode())
+			}
+		} else {
+			if err := os.WriteFile(f.lockPath, fallbackBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			defer injectMetadataMode(t, f.lockPath, os.ModeNamedPipe)()
+		}
+		_, err := Begin(ctx, f.repo, "unsafe-lock-nonregular")
+		requireUnsafeLockRecovery(t, err, "not a regular file")
+		if native {
+			info, err := os.Lstat(f.lockPath)
+			if err != nil {
+				t.Fatalf("non-regular lock target was removed: %v", err)
+			}
+			if info.Mode().IsRegular() || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				t.Fatalf("lock mode = %v, want non-regular target retained", info.Mode())
+			}
+		} else {
+			got, err := os.ReadFile(f.lockPath)
+			if err != nil || !bytes.Equal(got, fallbackBytes) {
+				t.Fatalf("lock target bytes = %q, %v; want unchanged", got, err)
+			}
+		}
+		f.requireUnchanged(t)
+	})
+
+	t.Run("inspection_error", func(t *testing.T) {
+		f := newUnsafeTransactionLockFixture(t)
+		lockBytes := []byte("foreign lock target\n")
+		if err := os.WriteFile(f.lockPath, lockBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		called := false
+		restore := replaceSeam(&lstatMetadataFileFn, func(path string) (os.FileInfo, error) {
+			if path != f.lockPath {
+				return nil, fmt.Errorf("unexpected metadata inspection %q, want %q", path, f.lockPath)
+			}
+			called = true
+			return nil, errors.New("injected metadata inspection failure")
+		})
+		defer restore()
+		tx, err := Begin(ctx, f.repo, "unsafe-lock-inspection")
+		if tx != nil {
+			_ = tx.Close()
+		}
+		requireUnsafeLockRecovery(t, err, "injected metadata inspection failure")
+		if !called {
+			t.Fatal("metadata inspection seam was not called for the transaction lock")
+		}
+		if got, err := os.ReadFile(f.lockPath); err != nil || !bytes.Equal(got, lockBytes) {
+			t.Fatalf("lock target bytes = %q, %v; want unchanged", got, err)
+		}
+		f.requireUnchanged(t)
+	})
+
+	t.Run("non_contention_acquisition_failure", func(t *testing.T) {
+		f := newUnsafeTransactionLockFixture(t)
+		lockBytes := []byte("foreign lock target\n")
+		if err := os.WriteFile(f.lockPath, lockBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		called := false
+		restore := replaceSeam(&acquireTransactionLeaseFn, func(path, command string) (io.Closer, error) {
+			called = true
+			if path != f.lockPath {
+				t.Errorf("acquire seam path = %q, want %q", path, f.lockPath)
+			}
+			if command != "outflow run-on-staged" {
+				t.Errorf("acquire seam command = %q, want %q", command, "outflow run-on-staged")
+			}
+			return nil, errors.New("injected non-contention lease acquisition failure")
+		})
+		defer restore()
+		tx, err := Begin(ctx, f.repo, "unsafe-lock-acquire")
+		if tx != nil {
+			_ = tx.Close()
+		}
+		requireUnsafeLockRecovery(t, err, "injected non-contention lease acquisition failure")
+		if !called {
+			t.Fatal("acquisition seam was not called for the transaction lock")
+		}
+		if got, err := os.ReadFile(f.lockPath); err != nil || !bytes.Equal(got, lockBytes) {
+			t.Fatalf("lock target bytes = %q, %v; want unchanged", got, err)
+		}
+		f.requireUnchanged(t)
+	})
+
+	t.Run("held_lease", func(t *testing.T) {
+		f := newUnsafeTransactionLockFixture(t)
+		holdTransactionLock(t, f.lockPath, "outflow run-on-staged")
+		lockBefore, err := os.ReadFile(f.lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(f.lockPath)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("held lock target = %v, %v; want regular lock file", info, err)
+		}
+		_, err = Begin(ctx, f.repo, "held-lock")
+		if !errors.Is(err, lockx.ErrHeld) {
+			t.Fatalf("Begin with held lease = %v, want lockx.ErrHeld", err)
+		}
+		if errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("held lease error = %v, must map to exit 4, not recovery exit 3", err)
+		}
+		if got, err := os.ReadFile(f.lockPath); err != nil || !bytes.Equal(got, lockBefore) {
+			t.Fatalf("held lock metadata = %q, %v; want unchanged", got, err)
+		}
+		f.requireUnchanged(t)
+	})
+
+	t.Run("windows_junction", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Log("native Windows junction/reparse case is not applicable on this platform")
+			return
+		}
+		f := newUnsafeTransactionLockFixture(t)
+		target := filepath.Join(t.TempDir(), "junction-target")
+		if err := os.MkdirAll(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(target, "foreign.txt")
+		sentinelBytes := []byte("foreign junction target\n")
+		if err := os.WriteFile(sentinel, sentinelBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		output, err := exec.CommandContext(t.Context(), "cmd", "/c", "mklink", "/J", f.lockPath, target).CombinedOutput()
+		native := err == nil
+		fallbackBytes := []byte("foreign reparse target\n")
+		if !native {
+			t.Logf("native junction unavailable; using deterministic inspection fault: %v (%s)", err, output)
+			if err := os.WriteFile(f.lockPath, fallbackBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			defer injectMetadataMode(t, f.lockPath, os.ModeIrregular)()
+		}
+		_, err = Begin(ctx, f.repo, "unsafe-lock-junction")
+		requireUnsafeLockRecovery(t, err, "not a regular file")
+		if native {
+			info, err := os.Lstat(f.lockPath)
+			if err != nil {
+				t.Fatalf("junction was removed: %v", err)
+			}
+			if info.Mode().IsRegular() {
+				t.Fatalf("junction lock mode = %v, want a reparse target retained", info.Mode())
+			}
+		} else {
+			got, err := os.ReadFile(f.lockPath)
+			if err != nil || !bytes.Equal(got, fallbackBytes) {
+				t.Fatalf("reparse lock target bytes = %q, %v; want unchanged", got, err)
+			}
+		}
+		if got, err := os.ReadFile(sentinel); err != nil || !bytes.Equal(got, sentinelBytes) {
+			t.Fatalf("junction target contents = %q, %v; want unchanged", got, err)
+		}
+		f.requireUnchanged(t)
+	})
 }
 
 func TestBeginRefusesNonDirectoryMetadata(t *testing.T) {

@@ -326,6 +326,107 @@ func TestRunOnStagedRealRunTaskFailureIsExitOne(t *testing.T) {
 	}
 }
 
+func TestRunOnStagedUnsafeLockExitThree(t *testing.T) {
+	dir := initRepository(t)
+	writeRepoFile(t, dir, "a.txt", "a\n")
+	runGit(t, dir, "add", "--", "a.txt")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
+	lockPath := repositoryGitPath(t, dir, ".outflow/run-on-staged/.lock")
+	runRoot := filepath.Dir(lockPath)
+	if err := os.MkdirAll(runRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	safePath := filepath.Join(runRoot, "safe-metadata.txt")
+	if err := os.WriteFile(safePath, []byte("safe metadata\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(lockPath, "foreign.txt")
+	targetBefore := []byte("foreign lock target\n")
+	if err := os.WriteFile(target, targetBefore, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := repositoryGitPath(t, dir, "index")
+	indexBefore, indexPresent, _ := readFileIfExists(t, indexPath)
+	safeBefore, safePresent, _ := readFileIfExists(t, safePath)
+
+	result := runCLI(t, dir, configPath, "--json", "run-on-staged")
+	if result.code != cli.ExitRecovery {
+		t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitRecovery, result.out, result.err)
+	}
+	if result.out != recoveryRequiredEnvelope {
+		t.Fatalf("stdout = %q, want %q", result.out, recoveryRequiredEnvelope)
+	}
+	if !strings.Contains(result.err, "transaction recovery required") {
+		t.Fatalf("stderr = %q, want recovery refusal diagnostic", result.err)
+	}
+	info, err := os.Lstat(lockPath)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("unsafe lock target = %v, %v; want directory retained", info, err)
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, targetBefore) {
+		t.Fatalf("unsafe lock target contents = %q, %v; want unchanged", got, err)
+	}
+	assertUnchanged(t, indexPath, indexBefore, indexPresent)
+	assertUnchanged(t, safePath, safeBefore, safePresent)
+	requireNoPath := func(path string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s exists, want absent: %v", path, err)
+		}
+	}
+	requireNoPath(filepath.Join(runRoot, "journal.json"))
+	txnRoot := filepath.Join(runRoot, "txn")
+	if entries, err := os.ReadDir(txnRoot); err == nil {
+		if len(entries) != 0 {
+			t.Fatalf("transaction directory entries = %v, want none", entries)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read transaction directory: %v", err)
+	}
+}
+
+func TestRunOnStagedHeldTransactionLockIsExitFour(t *testing.T) {
+	dir := initRepository(t)
+	writeRepoFile(t, dir, "a.txt", "base\n")
+	runGit(t, dir, "add", "--", "a.txt")
+	writeRepoFile(t, dir, "a.txt", "unstaged\n")
+	configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"a.txt\"]\n      commands: [[git, --version]]\n")
+	lockPath := repositoryGitPath(t, dir, ".outflow/run-on-staged/.lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holder := holdTestLock(t, lockPath, "outflow run-on-staged")
+	lockBefore, lockPresent, _ := readFileIfExists(t, lockPath)
+	indexPath := repositoryGitPath(t, dir, "index")
+	indexBefore, indexPresent, _ := readFileIfExists(t, indexPath)
+	worktree := filepath.Join(dir, "a.txt")
+	worktreeBefore, worktreePresent, _ := readFileIfExists(t, worktree)
+
+	result := runCLI(t, dir, configPath, "--json", "run-on-staged")
+	assertLockContentionResult(t, result.code, result.out, result.err, holder.pid, "outflow run-on-staged", lockHeldEnvelope)
+	if strings.Contains(strings.ToLower(result.err), "recovery required") {
+		t.Fatalf("stderr = %q, reported misleading recovery wording", result.err)
+	}
+	assertUnchanged(t, lockPath, lockBefore, lockPresent)
+	assertUnchanged(t, indexPath, indexBefore, indexPresent)
+	assertUnchanged(t, worktree, worktreeBefore, worktreePresent)
+	journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+	if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("held lock wrote a journal: %v", err)
+	}
+	txnRoot := repositoryGitPath(t, dir, ".outflow/run-on-staged/txn")
+	if entries, err := os.ReadDir(txnRoot); err == nil {
+		if len(entries) != 0 {
+			t.Fatalf("transaction directory entries = %v, want none", entries)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read transaction directory: %v", err)
+	}
+}
+
 func TestRunOnStagedRealRunRecoveryIsExitThree(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "a.txt", "a\n")

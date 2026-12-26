@@ -40,13 +40,15 @@ func restoreConflictf(format string, args ...any) error {
 // a test replaces one value for a single call and restores it. These are
 // variables, not decisions, so they add no coverage outcomes.
 var (
-	mkdirAllFn         = os.MkdirAll
-	readFileFn         = os.ReadFile
-	hashFileFn         = hashFile
-	persistJournalFn   = persistJournal
-	syncDirIfExistsFn  = syncDirIfExists
-	snapshotWorktreeFn = (*Transaction).snapshotWorktree
-	fileModeFn         = (*Transaction).fileModeRespected
+	mkdirAllFn                = os.MkdirAll
+	readFileFn                = os.ReadFile
+	hashFileFn                = hashFile
+	persistJournalFn          = persistJournal
+	syncDirIfExistsFn         = syncDirIfExists
+	snapshotWorktreeFn        = (*Transaction).snapshotWorktree
+	fileModeFn                = (*Transaction).fileModeRespected
+	lstatMetadataFileFn       = os.Lstat
+	acquireTransactionLeaseFn = lockx.Acquire
 )
 
 // Transaction is one effective-index transaction. A temporary commit leaves
@@ -111,10 +113,10 @@ func Begin(ctx context.Context, repo gitx.Repository, id string) (*Transaction, 
 	if err := admitMetadataLayout(repo, runOnStagedRoot, txnRoot); err != nil {
 		return nil, err
 	}
-	lockPath, err := gitPath(ctx, repo, ".outflow/run-on-staged/.lock")
-	if err != nil {
-		return nil, err
-	}
+	// Keep the final lock component unresolved: Git canonicalizes an existing
+	// final symlink through --git-path, which would hide it from Lstat and let
+	// Core's no-follow acquisition operate on the redirect target instead.
+	lockPath := filepath.Join(runOnStagedRoot, ".lock")
 	journalPath, err := gitPath(ctx, repo, ".outflow/run-on-staged/journal.json")
 	if err != nil {
 		return nil, err
@@ -131,13 +133,16 @@ func Begin(ctx context.Context, repo gitx.Repository, id string) (*Transaction, 
 	if err := mkdirAllFn(runOnStagedRoot, 0o755); err != nil {
 		return nil, err
 	}
+	if err := admitMetadataFile(lockPath); err != nil {
+		return nil, err
+	}
 
-	lease, err := lockx.Acquire(lockPath, "outflow run-on-staged")
+	lease, err := acquireTransactionLeaseFn(lockPath, "outflow run-on-staged")
 	if err != nil {
 		if errors.Is(err, lockx.ErrHeld) {
-			return nil, fmt.Errorf("acquire transaction lease: %w", err)
+			return nil, fmt.Errorf("acquire transaction lease (wait for the holder; do not remove the lock): %w", err)
 		}
-		return nil, err
+		return nil, fmt.Errorf("%w: acquire transaction lease (wait for the holder; do not remove the lock): %w", ErrRecoveryRequired, err)
 	}
 	acquired := true
 	defer func() {

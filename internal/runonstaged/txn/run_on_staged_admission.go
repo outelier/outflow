@@ -86,6 +86,22 @@ func validateDirectoryMode(path string, mode os.FileMode) error {
 	return nil
 }
 
+// admitMetadataFile permits a missing metadata file or an existing regular file
+// and refuses any other target without creating, removing, or rewriting it.
+func admitMetadataFile(path string) error {
+	info, err := lstatMetadataFileFn(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return recoveryf("inspect metadata file %q: %v", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return recoveryf("metadata file %q is a symlink, junction, reparse point, or not a regular file", path)
+	}
+	return nil
+}
+
 // refuseStrandedTransactions fails closed when the transaction root contains any
 // entry but no journal. An entry belongs to some run id, not necessarily this
 // one, and Begin never deletes or repairs it.
