@@ -2,10 +2,12 @@ package runonstaged
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/outelier/core/gitx"
@@ -134,5 +136,24 @@ func TestSplitPathsDeduplicatesAndSorts(t *testing.T) {
 	}
 	if empty := splitPaths(nil); len(empty) != 0 || empty == nil {
 		t.Fatalf("empty output = %#v", empty)
+	}
+}
+
+// TestDiscoverRejectsInvalidUTF8StagedPath uses a portable Git shim to return
+// raw non-UTF-8 staged path bytes on every platform without relying on the
+// filesystem's ability to represent such a filename.
+func TestDiscoverRejectsInvalidUTF8StagedPath(t *testing.T) {
+	_, repo := runOnStagedRepository(t)
+	installRunnerFakeGit(t, "invalid-utf8-discovery", []string{"diff", "--cached"}, nil)
+
+	files, err := Discover(context.Background(), repo)
+	if !errors.Is(err, ErrInvalidPlan) || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("Discover error = %v, want invalid plan for invalid UTF-8", err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("Discover returned %q for invalid UTF-8 output", files)
+	}
+	if strings.Contains(err.Error(), "\ufffd") {
+		t.Fatalf("Discover error lossily replaced the invalid path: %q", err)
 	}
 }

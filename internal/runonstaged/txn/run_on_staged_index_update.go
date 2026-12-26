@@ -27,7 +27,7 @@ func (t *Transaction) compareAndUpdateIndex(ctx context.Context, compare func(co
 	// before the hard subprocess deadline.
 	gitCtx, stopGit := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer stopGit()
-	cmd := exec.CommandContext(gitCtx, "git", "--no-optional-locks", "-C", t.Root, "update-index", "-z", "--index-info")
+	cmd := exec.CommandContext(gitCtx, "git", "--literal-pathspecs", "--no-optional-locks", "-C", t.Root, "update-index", "-z", "--index-info")
 	cmd.Dir = t.Root
 	cmd.Env = append(cmd.Environ(), "GIT_DIR="+t.Repo.GitDir, "GIT_WORK_TREE="+t.Root, "GIT_INDEX_FILE="+t.IndexPath,
 		"GIT_TERMINAL_PROMPT=0", "GIT_TRACE2_EVENT=1", "GIT_TRACE2_EVENT_NESTING=10")

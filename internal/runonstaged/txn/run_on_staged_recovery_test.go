@@ -2,12 +2,16 @@ package txn
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/outelier/core/gitx"
 	"github.com/outelier/core/lockx"
@@ -255,6 +259,630 @@ func TestRecoverCommittedJournalIndexRole(t *testing.T) {
 				t.Fatalf("committed recovery touched Git's index lock: %v", err)
 			}
 		})
+	}
+}
+
+func TestReadJournalRejectsInvalidUTF8Bytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.json")
+	raw := []byte("{\n  \"schema_version\": 1,\n  \"id\": \"bad-\xff-utf8\"\n}\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := fileBytes(t, path)
+
+	_, err := readJournal(path)
+	if !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("readJournal(invalid UTF-8) = %v, want recovery required UTF-8 refusal", err)
+	}
+	if !bytes.Equal(fileBytes(t, path), before) {
+		t.Fatal("readJournal rewrote invalid UTF-8 journal bytes")
+	}
+}
+
+// newPostCommitInterruptionFixture builds a verified awaiting-post-commit
+// handoff with real Git. Every matched path has a distinct original staged blob
+// and formatted commit-tree blob; unrelated paths remain staged as supplied.
+func newPostCommitInterruptionFixture(t *testing.T, matched, unrelated []string) postCommitFixture {
+	t.Helper()
+	matched = append([]string(nil), matched...)
+	sort.Strings(matched)
+	unrelated = append([]string(nil), unrelated...)
+	sort.Strings(unrelated)
+
+	root, repo := testRepo(t)
+	all := append(append([]string{}, matched...), unrelated...)
+	sort.Strings(all)
+	for _, path := range all {
+		writeTestFile(t, root, path, "base "+path+"\n")
+	}
+	stage(t, repo, all...)
+	runGit(t, repo, "commit", "-m", "base")
+	parent := strings.TrimSpace(string(runGit(t, repo, "rev-parse", "--verify", "HEAD")))
+	branch := strings.TrimSpace(string(runGit(t, repo, "symbolic-ref", "--quiet", "--short", "HEAD")))
+	if branch == "" {
+		t.Fatal("fixture HEAD is not on a branch")
+	}
+
+	for _, path := range all {
+		writeTestFile(t, root, path, "staged "+path+"\n")
+	}
+	stage(t, repo, all...)
+	entries, err := parseIndexEntries(runGit(t, repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--"))
+	if err != nil {
+		t.Fatalf("parse fixture index entries: %v", err)
+	}
+	byPath := make(map[string]IndexEntry, len(entries))
+	for _, entry := range entries {
+		if entry.Stage != "0" || entry.Mode != "100644" {
+			t.Fatalf("fixture index entry = %+v, want mode 100644 stage 0", entry)
+		}
+		if _, duplicate := byPath[entry.Path]; duplicate {
+			t.Fatalf("fixture has duplicate index entry for %q", entry.Path)
+		}
+		byPath[entry.Path] = entry
+	}
+	originalOIDs := make(map[string]string, len(matched))
+	formattedOIDs := make(map[string]string, len(matched))
+	indexModes := make(map[string]string, len(matched))
+	for _, path := range matched {
+		entry, ok := byPath[path]
+		if !ok || entry.OID == "" {
+			t.Fatalf("fixture has no staged entry for matched path %q", path)
+		}
+		originalOIDs[path] = entry.OID
+		indexModes[path] = entry.Mode
+		writeTestFile(t, root, path, "formatted "+path+"\n")
+		formatted := strings.TrimSpace(string(runGit(t, repo, "hash-object", "-w", "--", path)))
+		if err := validateIndexOID(formatted); err != nil {
+			t.Fatalf("formatted object ID for %q: %v", path, err)
+		}
+		formattedOIDs[path] = formatted
+	}
+
+	var treeInput bytes.Buffer
+	for _, entry := range entries {
+		oid := entry.OID
+		if formatted, ok := formattedOIDs[entry.Path]; ok {
+			oid = formatted
+		}
+		fmt.Fprintf(&treeInput, "%s blob %s\t%s\x00", entry.Mode, oid, entry.Path)
+	}
+	tree := strings.TrimSpace(string(runGitInput(t, repo, treeInput.String(), "mktree", "-z")))
+	if err := validateIndexOID(tree); err != nil {
+		t.Fatalf("path-limited tree object ID: %v", err)
+	}
+	commit := strings.TrimSpace(string(runGit(t, repo, "commit-tree", "-p", parent, "-m", "path-limited", tree)))
+	if err := validateIndexOID(commit); err != nil {
+		t.Fatalf("path-limited commit object ID: %v", err)
+	}
+	runGit(t, repo, "update-ref", "refs/heads/"+branch, commit, parent)
+
+	data := fileBytes(t, repo.IndexPath)
+	runRoot, err := gitPath(t.Context(), repo, ".outflow/run-on-staged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	journalPath := filepath.Join(runRoot, "journal.json")
+	id := "post-commit-interruption"
+	dir := filepath.Join(runRoot, "txn", id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.backup"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	temporaryIndex := filepath.Join(repo.GitDir, fmt.Sprintf("next-index-%d.lock", os.Getpid()))
+	journal := Journal{
+		SchemaVersion:  JournalSchemaVersion,
+		ID:             id,
+		PID:            os.Getpid(),
+		Phase:          PhaseAwaitingPostCommit,
+		StartedAt:      time.Now().UTC(),
+		Dir:            dir,
+		Root:           repo.Root,
+		IndexRole:      IndexTemporaryCommit,
+		ParentPrepared: true,
+		CommitTree:     tree,
+		Original: Checkpoint{
+			Head:        parent,
+			Branch:      branch,
+			IndexPath:   temporaryIndex,
+			IndexSHA256: sha256Hex(data),
+			Worktree:    map[string]string{},
+			Merge:       map[string]string{},
+			OIDs:        originalOIDs,
+			IndexModes:  cloneMap(indexModes),
+		},
+		Verified: &Checkpoint{
+			Head:       commit,
+			Branch:     branch,
+			IndexPath:  repo.IndexPath,
+			Worktree:   map[string]string{},
+			Merge:      map[string]string{},
+			OIDs:       formattedOIDs,
+			IndexModes: cloneMap(indexModes),
+		},
+		Files: append([]string{}, matched...),
+	}
+	intended := cloneCheckpoint(*journal.Verified)
+	journal.Intended = &intended
+	if err := persistJournal(journalPath, journal); err != nil {
+		t.Fatal(err)
+	}
+	f := postCommitFixture{
+		Root:        root,
+		Repo:        repo,
+		Destination: repo.IndexPath,
+		ParentHead:  parent,
+		Commit:      commit,
+		Tree:        tree,
+		Branch:      branch,
+		JournalPath: journalPath,
+		Dir:         dir,
+		Journal:     journal,
+	}
+	if len(matched) != 0 {
+		f.Unformatted = originalOIDs[matched[0]]
+		f.Formatted = formattedOIDs[matched[0]]
+	}
+	return f
+}
+
+func recordPostCommitPair(t *testing.T, f postCommitFixture, mutate func(*Journal)) {
+	t.Helper()
+	journal := mustReadJournal(t, f.JournalPath)
+	journal.PostCommitIndex = f.Destination
+	journal.PostCommitHead = f.Commit
+	if mutate != nil {
+		mutate(&journal)
+	}
+	if err := persistJournal(f.JournalPath, journal); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostCommitVerifiesMatchedTreeEntriesBeforeRecordingHandoff(t *testing.T) {
+	f := newPostCommitFixture(t)
+	journal := mustReadJournal(t, f.JournalPath)
+	if journal.Intended == nil {
+		t.Fatal("fixture journal has no intended checkpoint")
+	}
+	journal.Intended.OIDs[postCommitPath] = f.Unformatted
+	if err := persistJournal(f.JournalPath, journal); err != nil {
+		t.Fatal(err)
+	}
+	beforeJournal := fileBytes(t, f.JournalPath)
+	beforeIndex := fileBytes(t, f.Destination)
+	backupPath := filepath.Join(f.Dir, "index.backup")
+	beforeBackup := fileBytes(t, backupPath)
+
+	err := PostCommit(t.Context(), f.Repo, ".git/index", postCommitAllow)
+	requirePostCommitError(t, err, "differs from the journal")
+	if got := fileBytes(t, f.JournalPath); !bytes.Equal(got, beforeJournal) {
+		t.Fatal("mismatched matched-tree entry changed or recorded the handoff journal")
+	}
+	if got := fileBytes(t, f.Destination); !bytes.Equal(got, beforeIndex) {
+		t.Fatal("mismatched matched-tree entry changed the destination index")
+	}
+	if got := fileBytes(t, backupPath); !bytes.Equal(got, beforeBackup) {
+		t.Fatal("mismatched matched-tree entry changed the handoff backup")
+	}
+	recorded := mustReadJournal(t, f.JournalPath)
+	if recorded.PostCommitIndex != "" || recorded.PostCommitHead != "" {
+		t.Fatalf("handoff pair was recorded before matched-tree verification: index=%q head=%q", recorded.PostCommitIndex, recorded.PostCommitHead)
+	}
+	requirePostCommitJournalPresent(t, f)
+}
+
+func TestPostCommitReconciliationResumesAfterPartialApply(t *testing.T) {
+	f := newPostCommitInterruptionFixture(t, []string{"a.txt", "b.txt"}, []string{"c.txt"})
+	recordPostCommitPair(t, f, nil)
+	aIntended := f.Journal.Verified.OIDs["a.txt"]
+	runGit(t, f.Repo, "update-index", "--add", "--cacheinfo", "100644,"+aIntended+",a.txt")
+	beforeA := runGit(t, f.Repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", "a.txt")
+	beforeC := runGit(t, f.Repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", "c.txt")
+	aWorktree := readTestFile(t, f.Root, "a.txt")
+	cWorktree := readTestFile(t, f.Root, "c.txt")
+
+	got, err := Recover(t.Context(), f.Repo, false)
+	if err != nil || got.State != "committed" {
+		t.Fatalf("partial-apply recovery = %+v, %v; want committed", got, err)
+	}
+	if value := indexContent(t, f.Repo, "a.txt"); value != "formatted a.txt\n" {
+		t.Fatalf("already-intended a.txt = %q, want formatted bytes", value)
+	}
+	if value := indexContent(t, f.Repo, "b.txt"); value != "formatted b.txt\n" {
+		t.Fatalf("original b.txt = %q, want formatted bytes", value)
+	}
+	if value := indexContent(t, f.Repo, "c.txt"); value != "staged c.txt\n" {
+		t.Fatalf("unrelated c.txt = %q, want unchanged staged bytes", value)
+	}
+	if after := runGit(t, f.Repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", "a.txt"); !bytes.Equal(after, beforeA) {
+		t.Fatalf("already-intended a.txt entry changed: %q -> %q", beforeA, after)
+	}
+	if after := runGit(t, f.Repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", "c.txt"); !bytes.Equal(after, beforeC) {
+		t.Fatalf("unrelated c.txt entry changed: %q -> %q", beforeC, after)
+	}
+	if got := readTestFile(t, f.Root, "a.txt"); got != aWorktree {
+		t.Fatalf("already-intended worktree changed: %q -> %q", aWorktree, got)
+	}
+	if got := readTestFile(t, f.Root, "c.txt"); got != cWorktree {
+		t.Fatalf("unrelated worktree changed: %q -> %q", cWorktree, got)
+	}
+	requirePostCommitJournalRemoved(t, f)
+}
+
+func TestPostCommitReconciliationVerifiesAllEntriesBeforeWriting(t *testing.T) {
+	f := newPostCommitInterruptionFixture(t, []string{"a.txt", "b.txt"}, nil)
+	recordPostCommitPair(t, f, nil)
+	third := strings.TrimSpace(string(runGitInput(t, f.Repo, "third state b\n", "hash-object", "-w", "--stdin")))
+	runGit(t, f.Repo, "update-index", "--add", "--cacheinfo", "100644,"+third+",b.txt")
+	beforeIndex := fileBytes(t, f.Destination)
+	beforeJournal := fileBytes(t, f.JournalPath)
+	beforeBackup := fileBytes(t, filepath.Join(f.Dir, "index.backup"))
+
+	got, err := Recover(t.Context(), f.Repo, false)
+	if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+		t.Fatalf("third-state recovery = %+v, %v; want recovery required", got, err)
+	}
+	if !strings.Contains(err.Error(), "unexpected destination index entry") {
+		t.Fatalf("third-state recovery error = %v, want unexpected destination index entry", err)
+	}
+	if got := fileBytes(t, f.Destination); !bytes.Equal(got, beforeIndex) {
+		t.Fatal("partial update was written before every matched entry was classified")
+	}
+	if got := fileBytes(t, f.JournalPath); !bytes.Equal(got, beforeJournal) {
+		t.Fatal("refusal changed the handoff journal")
+	}
+	if got := fileBytes(t, filepath.Join(f.Dir, "index.backup")); !bytes.Equal(got, beforeBackup) {
+		t.Fatal("refusal changed the handoff backup")
+	}
+	requirePostCommitJournalPresent(t, f)
+}
+
+func TestPostCommitReconciliationVerifiesDestinationAndCommitIdentity(t *testing.T) {
+	t.Run("recorded_destination_missing", func(t *testing.T) {
+		f := newPostCommitInterruptionFixture(t, []string{"a.txt"}, nil)
+		recordPostCommitPair(t, f, func(j *Journal) {
+			j.PostCommitIndex = filepath.Join(t.TempDir(), "missing-index")
+		})
+		beforeIndex := fileBytes(t, f.Destination)
+		beforeJournal := fileBytes(t, f.JournalPath)
+		got, err := Recover(t.Context(), f.Repo, false)
+		if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+			t.Fatalf("missing destination recovery = %+v, %v; want recovery required", got, err)
+		}
+		if !bytes.Equal(fileBytes(t, f.Destination), beforeIndex) || !bytes.Equal(fileBytes(t, f.JournalPath), beforeJournal) {
+			t.Fatal("missing destination refusal changed the destination or journal")
+		}
+		requirePostCommitJournalPresent(t, f)
+	})
+
+	t.Run("recorded_head_mismatch", func(t *testing.T) {
+		f := newPostCommitInterruptionFixture(t, []string{"a.txt"}, nil)
+		recordPostCommitPair(t, f, func(j *Journal) { j.PostCommitHead = f.ParentHead })
+		beforeIndex := fileBytes(t, f.Destination)
+		beforeJournal := fileBytes(t, f.JournalPath)
+		got, err := Recover(t.Context(), f.Repo, false)
+		if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "HEAD changed after") {
+			t.Fatalf("head mismatch recovery = %+v, %v; want recovery required with head mismatch", got, err)
+		}
+		if !bytes.Equal(fileBytes(t, f.Destination), beforeIndex) || !bytes.Equal(fileBytes(t, f.JournalPath), beforeJournal) {
+			t.Fatal("head mismatch refusal changed the destination or journal")
+		}
+		requirePostCommitJournalPresent(t, f)
+	})
+
+	t.Run("commit_tree_mismatch", func(t *testing.T) {
+		f := newPostCommitInterruptionFixture(t, []string{"a.txt"}, nil)
+		parentTree := strings.TrimSpace(string(runGit(t, f.Repo, "rev-parse", f.ParentHead+"^{tree}")))
+		recordPostCommitPair(t, f, func(j *Journal) { j.CommitTree = parentTree })
+		beforeIndex := fileBytes(t, f.Destination)
+		beforeJournal := fileBytes(t, f.JournalPath)
+		got, err := Recover(t.Context(), f.Repo, false)
+		if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" ||
+			(!strings.Contains(err.Error(), "verified commit entry") && !strings.Contains(err.Error(), "commit tree")) {
+			t.Fatalf("tree mismatch recovery = %+v, %v; want recovery required with tree mismatch", got, err)
+		}
+		if !bytes.Equal(fileBytes(t, f.Destination), beforeIndex) || !bytes.Equal(fileBytes(t, f.JournalPath), beforeJournal) {
+			t.Fatal("tree mismatch refusal changed the destination or journal")
+		}
+		requirePostCommitJournalPresent(t, f)
+	})
+
+	t.Run("amended_commit_qualifies", func(t *testing.T) {
+		f := newPostCommitInterruptionFixture(t, []string{"a.txt"}, nil)
+		amended := strings.TrimSpace(string(runGit(t, f.Repo, "commit-tree", "-m", "amended path-limited", f.Tree)))
+		runGit(t, f.Repo, "update-ref", "refs/heads/"+f.Branch, amended, f.Commit)
+		recordPostCommitPair(t, f, func(j *Journal) { j.PostCommitHead = amended })
+		got, err := Recover(t.Context(), f.Repo, false)
+		if err != nil || got.State != "committed" {
+			t.Fatalf("amended recovery = %+v, %v; want committed", got, err)
+		}
+		if value := indexContent(t, f.Repo, "a.txt"); value != "formatted a.txt\n" {
+			t.Fatalf("amended destination a.txt = %q, want formatted bytes", value)
+		}
+		requirePostCommitJournalRemoved(t, f)
+	})
+
+	t.Run("amended_commit_unexpected_parents", func(t *testing.T) {
+		f := newPostCommitInterruptionFixture(t, []string{"a.txt"}, nil)
+		wrong := strings.TrimSpace(string(runGit(t, f.Repo, "commit-tree", "-p", f.Commit, "-m", "wrong parents", f.Tree)))
+		runGit(t, f.Repo, "update-ref", "refs/heads/"+f.Branch, wrong, f.Commit)
+		recordPostCommitPair(t, f, func(j *Journal) { j.PostCommitHead = wrong })
+		beforeIndex := fileBytes(t, f.Destination)
+		beforeJournal := fileBytes(t, f.JournalPath)
+		got, err := Recover(t.Context(), f.Repo, false)
+		if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" || !strings.Contains(err.Error(), "unexpected parents") {
+			t.Fatalf("unexpected-parent recovery = %+v, %v; want recovery required with unexpected parents", got, err)
+		}
+		if !bytes.Equal(fileBytes(t, f.Destination), beforeIndex) || !bytes.Equal(fileBytes(t, f.JournalPath), beforeJournal) {
+			t.Fatal("unexpected-parent refusal changed the destination or journal")
+		}
+		requirePostCommitJournalPresent(t, f)
+	})
+}
+
+func TestPostCommitComparisonRequiresCompleteVerifiedEvidence(t *testing.T) {
+	cases := []struct {
+		name     string
+		mutate   func(*Journal, postCommitFixture)
+		fragment string
+	}{
+		{
+			name: "missing_destination",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = ""
+				j.PostCommitHead = f.Commit
+			},
+			fragment: "complete recorded destination/HEAD pair",
+		},
+		{
+			name: "missing_head",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = f.Destination
+				j.PostCommitHead = ""
+			},
+			fragment: "complete recorded destination/HEAD pair",
+		},
+		{
+			name: "relative_destination",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = ".git/index"
+				j.PostCommitHead = f.Commit
+			},
+			fragment: "unsafe recorded post-commit destination index",
+		},
+		{
+			name: "noncanonical_destination",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = f.Destination + "/../index"
+				j.PostCommitHead = f.Commit
+			},
+			fragment: "unsafe recorded post-commit destination index",
+		},
+		{
+			name: "lock_destination",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = filepath.Join(f.Repo.GitDir, "index.lock")
+				j.PostCommitHead = f.Commit
+			},
+			fragment: "unsafe recorded post-commit destination index",
+		},
+		{
+			name: "invalid_head",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = f.Destination
+				j.PostCommitHead = "not-an-object-id"
+			},
+			fragment: "valid recorded HEAD",
+		},
+		{
+			name: "nil_intended",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = f.Destination
+				j.PostCommitHead = f.Commit
+				j.Intended = nil
+			},
+			fragment: "intended checkpoint",
+		},
+		{
+			name: "invalid_intended_entry",
+			mutate: func(j *Journal, f postCommitFixture) {
+				j.PostCommitIndex = f.Destination
+				j.PostCommitHead = f.Commit
+				j.Intended.OIDs[postCommitPath] = "short"
+			},
+			fragment: "invalid journal index entry",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPostCommitFixture(t)
+			journal := finishJournal(f)
+			tc.mutate(&journal, f)
+			tx := &Transaction{Repo: &f.Repo, Root: f.Root, Dir: f.Dir, journalPath: f.JournalPath}
+			_, err := tx.postCommitComparison(context.Background(), journal)
+			if !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), tc.fragment) {
+				t.Fatalf("postCommitComparison = %v, want recovery required containing %q", err, tc.fragment)
+			}
+		})
+	}
+}
+
+func TestFinishPostCommitRequiresCompleteRecordedPair(t *testing.T) {
+	for _, missing := range []string{"destination", "head"} {
+		t.Run(missing, func(t *testing.T) {
+			f := newPostCommitFixture(t)
+			journal := finishJournal(f)
+			if missing == "destination" {
+				journal.PostCommitIndex = ""
+			} else {
+				journal.PostCommitHead = ""
+			}
+			beforeIndex := fileBytes(t, f.Destination)
+			beforeJournal := fileBytes(t, f.JournalPath)
+			tx := &Transaction{Repo: &f.Repo, Root: f.Root, Dir: f.Dir, journalPath: f.JournalPath}
+			err := tx.finishPostCommit(context.Background(), journal)
+			if !errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "complete recorded destination/HEAD pair") {
+				t.Fatalf("finishPostCommit = %v, want complete pair refusal", err)
+			}
+			if !bytes.Equal(fileBytes(t, f.Destination), beforeIndex) || !bytes.Equal(fileBytes(t, f.JournalPath), beforeJournal) {
+				t.Fatal("incomplete pair refusal changed the destination or journal")
+			}
+		})
+	}
+}
+
+func TestPostCommitReconciliationHandoffPairStates(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		apply func(*Journal, postCommitFixture)
+	}{
+		{
+			name:  "destination_without_head",
+			apply: func(j *Journal, f postCommitFixture) { j.PostCommitIndex = f.Destination; j.PostCommitHead = "" },
+		},
+		{
+			name:  "head_without_destination",
+			apply: func(j *Journal, f postCommitFixture) { j.PostCommitIndex = ""; j.PostCommitHead = f.Commit },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, live := range []bool{true, false} {
+				mode := "recover"
+				if live {
+					mode = "post_commit"
+				}
+				t.Run(mode, func(t *testing.T) {
+					f := newPostCommitInterruptionFixture(t, []string{"a.txt"}, nil)
+					recordPostCommitPair(t, f, func(j *Journal) { tc.apply(j, f) })
+					beforeIndex := fileBytes(t, f.Destination)
+					beforeJournal := fileBytes(t, f.JournalPath)
+					var err error
+					if live {
+						err = PostCommit(t.Context(), f.Repo, f.Destination, postCommitAllow)
+					} else {
+						var got RecoveryResult
+						got, err = Recover(t.Context(), f.Repo, false)
+						if got.State != "required" {
+							t.Fatalf("incomplete-pair recovery state = %q, want required", got.State)
+						}
+					}
+					if !errors.Is(err, ErrRecoveryRequired) {
+						t.Fatalf("incomplete pair error = %v, want ErrRecoveryRequired", err)
+					}
+					if !bytes.Equal(fileBytes(t, f.Destination), beforeIndex) || !bytes.Equal(fileBytes(t, f.JournalPath), beforeJournal) {
+						t.Fatal("incomplete pair refusal changed the destination or journal")
+					}
+					requirePostCommitJournalPresent(t, f)
+				})
+			}
+		})
+	}
+
+	t.Run("neither_successful_commit_fails_abort_proof", func(t *testing.T) {
+		f := newPostCommitInterruptionFixture(t, []string{"a.txt"}, nil)
+		beforeIndex := fileBytes(t, f.Destination)
+		beforeJournal := fileBytes(t, f.JournalPath)
+		beforeWorktree := readTestFile(t, f.Root, "a.txt")
+		for _, dryRun := range []bool{true, false} {
+			got, err := Recover(t.Context(), f.Repo, dryRun)
+			if !errors.Is(err, ErrRecoveryRequired) || got.State != "required" {
+				t.Fatalf("successful-commit abort proof (dry=%t) = %+v, %v; want recovery required", dryRun, got, err)
+			}
+			if !bytes.Equal(fileBytes(t, f.Destination), beforeIndex) || !bytes.Equal(fileBytes(t, f.JournalPath), beforeJournal) || readTestFile(t, f.Root, "a.txt") != beforeWorktree {
+				t.Fatalf("abort-proof refusal (dry=%t) changed evidence or worktree", dryRun)
+			}
+		}
+		requirePostCommitJournalPresent(t, f)
+	})
+
+	t.Run("neither_aborted_commit_restores", func(t *testing.T) {
+		repo, tx, _ := verifiedAbortFixture(t)
+		got, err := Recover(t.Context(), repo, false)
+		if err != nil || got.State != "restored" {
+			t.Fatalf("aborted-commit recovery = %+v, %v; want restored", got, err)
+		}
+		if readTestFile(t, tx.Root, "a.txt") != "original\n" || readTestFile(t, tx.Root, "b.txt") != "original\n" {
+			t.Fatal("aborted-commit recovery did not restore the original worktree")
+		}
+		if _, err := os.Lstat(tx.journalPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("aborted-commit recovery retained the journal: %v", err)
+		}
+	})
+}
+
+func TestPostCommitTerminalCheckpointBeforeCleanup(t *testing.T) {
+	f := newPostCommitFixture(t)
+	failed := false
+	restore := replaceSeam(&syncDirIfExistsFn, func(dir string) error {
+		if !failed {
+			failed = true
+			return errors.New("injected terminal cleanup interruption")
+		}
+		return syncDirIfExists(dir)
+	})
+	defer restore()
+
+	err := PostCommit(t.Context(), f.Repo, ".git/index", postCommitAllow)
+	requirePostCommitError(t, err, "clean up completed post-commit reconciliation")
+	if !failed {
+		t.Fatal("terminal cleanup did not run cleanup seam")
+	}
+	journal := mustReadJournal(t, f.JournalPath)
+	if journal.Phase != PhaseCommitted {
+		t.Fatalf("interrupted cleanup journal phase = %q, want %q persisted before deletion", journal.Phase, PhaseCommitted)
+	}
+	if _, err := os.Lstat(f.Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted cleanup retained transaction directory: %v", err)
+	}
+	if value := indexContent(t, f.Repo, postCommitPath); value != postCommitFormatted {
+		t.Fatalf("destination a.txt = %q, want verified formatted bytes", value)
+	}
+}
+
+func TestPostCommitInterruptedTerminalCleanupResumes(t *testing.T) {
+	f := newPostCommitFixture(t)
+	failed := false
+	restore := replaceSeam(&syncDirIfExistsFn, func(dir string) error {
+		if !failed {
+			failed = true
+			return errors.New("injected terminal cleanup interruption")
+		}
+		return syncDirIfExists(dir)
+	})
+
+	err := PostCommit(t.Context(), f.Repo, ".git/index", postCommitAllow)
+	requirePostCommitError(t, err, "clean up completed post-commit reconciliation")
+	if !failed {
+		t.Fatal("terminal cleanup did not reach the interruption seam")
+	}
+	restore()
+	journal := mustReadJournal(t, f.JournalPath)
+	if journal.Phase != PhaseCommitted {
+		t.Fatalf("interrupted cleanup journal phase = %q, want %q", journal.Phase, PhaseCommitted)
+	}
+	if _, err := os.Lstat(f.Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted cleanup retained transaction directory: %v", err)
+	}
+
+	third := strings.TrimSpace(string(runGitInput(t, f.Repo, "foreign after terminal checkpoint\n", "hash-object", "-w", "--stdin")))
+	runGit(t, f.Repo, "update-index", "--add", "--cacheinfo", "100644,"+third+","+postCommitPath)
+	writeTestFile(t, f.Root, postCommitPath, "foreign worktree after terminal checkpoint\n")
+
+	got, err := Recover(t.Context(), f.Repo, false)
+	if err != nil || got.State != "committed" {
+		t.Fatalf("resumed terminal cleanup = %+v, %v; want committed", got, err)
+	}
+	if _, err := os.Lstat(f.JournalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resumed terminal cleanup kept the journal: %v", err)
+	}
+	if oid := indexOID(t, f.Repo, postCommitPath); oid != third {
+		t.Fatalf("resumed cleanup revalidated or rewrote the index: a.txt OID = %q, want foreign %q", oid, third)
+	}
+	if value := readTestFile(t, f.Root, postCommitPath); value != "foreign worktree after terminal checkpoint\n" {
+		t.Fatalf("resumed cleanup revalidated or rewrote the worktree: %q", value)
 	}
 }
 

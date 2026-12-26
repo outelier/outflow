@@ -604,6 +604,59 @@ func TestRecoverRequiredJSONAtBinaryBoundary(t *testing.T) {
 	}
 }
 
+func TestRecoveryRejectsInvalidUTF8Journal(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		name := "real"
+		if dryRun {
+			name = "dry"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := initRepository(t)
+			beginRecoverFixture(t, dir, "invalid-utf8", nil)
+			journalPath := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+			data, err := os.ReadFile(journalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			needle := []byte("invalid-utf8")
+			if !bytes.Contains(data, needle) {
+				t.Fatalf("journal fixture lacks marker: %s", data)
+			}
+			injected := bytes.Replace(data, needle, []byte("invalid-\xff-utf8"), 1)
+			if bytes.Equal(injected, data) || !bytes.Contains(injected, []byte{0xff}) {
+				t.Fatal("journal fixture was not mutated with invalid UTF-8")
+			}
+			if err := os.WriteFile(journalPath, injected, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			backupPath := repositoryGitPath(t, dir, ".outflow/run-on-staged/txn/invalid-utf8/index.backup")
+			indexPath := repositoryGitPath(t, dir, "index")
+			journalBefore, journalPresent, _ := readFileIfExists(t, journalPath)
+			backupBefore, backupPresent, _ := readFileIfExists(t, backupPath)
+			indexBefore, indexPresent, _ := readFileIfExists(t, indexPath)
+			args := []string{"--json"}
+			if dryRun {
+				args = append(args, "--dry-run")
+			}
+			args = append(args, "run-on-staged", "recover")
+
+			result := runCLI(t, dir, "", args...)
+			if result.code != cli.ExitRecovery {
+				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitRecovery, result.out, result.err)
+			}
+			if result.out != recoveryRequiredEnvelope {
+				t.Fatalf("stdout = %q, want the exact fixed recovery envelope %q", result.out, recoveryRequiredEnvelope)
+			}
+			if result.err == "" || !strings.Contains(result.err, "UTF-8") {
+				t.Fatalf("stderr = %q, want a UTF-8 diagnostic", result.err)
+			}
+			assertUnchanged(t, journalPath, journalBefore, journalPresent)
+			assertUnchanged(t, backupPath, backupBefore, backupPresent)
+			assertUnchanged(t, indexPath, indexBefore, indexPresent)
+		})
+	}
+}
+
 func TestStandaloneRecoverIsNotACommand(t *testing.T) {
 	result := runCLI(t, initRepository(t), "", "recover")
 	if result.code != cli.ExitUsage || result.out != "" {

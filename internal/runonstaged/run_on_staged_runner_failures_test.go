@@ -144,6 +144,16 @@ func copyRunnerFile(source, dest string) error {
 
 func runRunnerFakeGit(args []string) int {
 	mode := os.Getenv(runnerFakeGitModeEnv)
+	if mode == "invalid-utf8-discovery" {
+		if !runnerTokensMatch(args, strings.Split(os.Getenv(runnerFakeGitMatchEnv), "\x1f")) {
+			return delegateRunnerGit(args)
+		}
+		if _, err := os.Stdout.Write([]byte("ok.txt\x00bad\xff\xfe.txt\x00")); err != nil {
+			fmt.Fprintf(os.Stderr, "fake git: write invalid UTF-8 discovery: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 	if mode == "" || !runnerTokensMatch(args, strings.Split(os.Getenv(runnerFakeGitMatchEnv), "\x1f")) {
 		return delegateRunnerGit(args)
 	}

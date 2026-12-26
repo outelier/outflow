@@ -325,7 +325,10 @@ func TestPostCommitGuardRecordedDestination(t *testing.T) {
 	t.Parallel()
 	t.Run("same_location_resumes_and_completes", func(t *testing.T) {
 		f := newPostCommitFixture(t)
-		mutatePostCommitGuardJournal(t, f, func(j *Journal) { j.PostCommitIndex = f.Destination })
+		mutatePostCommitGuardJournal(t, f, func(j *Journal) {
+			j.PostCommitIndex = f.Destination
+			j.PostCommitHead = f.Commit
+		})
 
 		if err := PostCommit(context.Background(), f.Repo, ".git/index", postCommitAllow); err != nil {
 			t.Fatal(err)
@@ -356,6 +359,7 @@ func TestPostCommitGuardRecordedDestination(t *testing.T) {
 		f := newPostCommitFixture(t)
 		mutatePostCommitGuardJournal(t, f, func(j *Journal) {
 			j.PostCommitIndex = filepath.Join(t.TempDir(), "recorded-index")
+			j.PostCommitHead = f.Commit
 		})
 		index := fileBytes(t, f.Destination)
 		journal := fileBytes(t, f.JournalPath)
@@ -370,6 +374,7 @@ func TestPostCommitGuardRecordedDestination(t *testing.T) {
 		f := newPostCommitFixture(t)
 		mutatePostCommitGuardJournal(t, f, func(j *Journal) {
 			j.PostCommitIndex = filepath.Join(t.TempDir(), filepath.Base(f.Destination))
+			j.PostCommitHead = f.Commit
 		})
 		index := fileBytes(t, f.Destination)
 		journal := fileBytes(t, f.JournalPath)
@@ -527,7 +532,10 @@ func TestVerifyPostCommitHeadGuardRecordedAndTree(t *testing.T) {
 	t.Parallel()
 	t.Run("recorded_head_changed", func(t *testing.T) {
 		f := newPostCommitFixture(t)
-		mutatePostCommitGuardJournal(t, f, func(j *Journal) { j.PostCommitHead = f.ParentHead })
+		mutatePostCommitGuardJournal(t, f, func(j *Journal) {
+			j.PostCommitIndex = f.Destination
+			j.PostCommitHead = f.ParentHead
+		})
 		index := fileBytes(t, f.Destination)
 		journal := fileBytes(t, f.JournalPath)
 

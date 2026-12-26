@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/outelier/core/gitx"
 )
@@ -358,6 +359,9 @@ func readJournal(path string) (Journal, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Journal{}, err
+	}
+	if !utf8.Valid(data) {
+		return Journal{}, fmt.Errorf("%w: invalid journal: bytes are not valid UTF-8", ErrRecoveryRequired)
 	}
 	var journal Journal
 	if err := json.Unmarshal(data, &journal, json.RejectUnknownMembers(true)); err != nil {

@@ -8,6 +8,7 @@ package txn
 // lock, or live repository state is replaced.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -39,6 +40,141 @@ func fakeGitAt(t *testing.T, mode string, matcher fakeGitMatcher, count int, ext
 // actually resolved. A journal path outside the physical Git directory is
 // refused after the lease path and transaction path resolve normally, before
 // any journal, transaction directory, backup, or index write.
+func TestRunOnStagedRestagesPatternCharacterPathLiterally(t *testing.T) {
+	ctx := context.Background()
+	target, neighbor := "[a].txt", "a.txt"
+
+	t.Run("transaction", func(t *testing.T) {
+		root, repo := testRepo(t)
+		writeTestFile(t, root, target, "base target\n")
+		writeTestFile(t, root, neighbor, "base neighbor\n")
+		stage(t, repo, target, neighbor)
+		runGit(t, repo, "commit", "-m", "base")
+		writeTestFile(t, root, target, "staged target\n")
+		writeTestFile(t, root, neighbor, "staged neighbor\n")
+		stage(t, repo, target, neighbor)
+		// A pathspec pattern for [a].txt would also match a.txt and sweep this
+		// unrelated unstaged edit into the index.
+		writeTestFile(t, root, neighbor, "unstaged neighbor\n")
+		neighborEntry := runGit(t, repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", neighbor)
+
+		tx, err := Begin(ctx, repo, "literal-pattern-transaction")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Close() })
+		for _, step := range []func() error{
+			func() error { return tx.Prepare(ctx, []string{target}) },
+			func() error { return tx.StartTasks(ctx) },
+			func() error {
+				writeTestFile(t, root, target, "formatted target\n")
+				return nil
+			},
+			func() error { return tx.ObserveTasks(ctx) },
+			func() error { return tx.Restage(ctx, []string{target}) },
+			func() error { return tx.RestoreUnstaged(ctx) },
+			func() error { return tx.Verify(ctx, []string{target}) },
+			func() error { return tx.Commit(ctx) },
+		} {
+			if err := step(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := indexContent(t, repo, target); got != "formatted target\n" {
+			t.Fatalf("intended index content = %q, want formatted target", got)
+		}
+		if got := indexContent(t, repo, neighbor); got != "staged neighbor\n" {
+			t.Fatalf("neighboring index content = %q, want staged neighbor", got)
+		}
+		if got := runGit(t, repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", neighbor); !bytes.Equal(got, neighborEntry) {
+			t.Fatalf("neighboring staged entry changed: %q -> %q", neighborEntry, got)
+		}
+		if got := readTestFile(t, root, neighbor); got != "unstaged neighbor\n" {
+			t.Fatalf("neighboring worktree = %q, want untouched unstaged bytes", got)
+		}
+	})
+
+	t.Run("recovery", func(t *testing.T) {
+		root, repo := testRepo(t)
+		writeTestFile(t, root, target, "base target\n")
+		writeTestFile(t, root, neighbor, "base neighbor\n")
+		stage(t, repo, target, neighbor)
+		runGit(t, repo, "commit", "-m", "base")
+		writeTestFile(t, root, target, "staged target\n")
+		writeTestFile(t, root, neighbor, "staged neighbor\n")
+		stage(t, repo, target, neighbor)
+		writeTestFile(t, root, neighbor, "unstaged neighbor\n")
+		neighborEntry := runGit(t, repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", neighbor)
+
+		tx, err := Begin(ctx, repo, "literal-pattern-recovery")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []func() error{
+			func() error { return tx.Prepare(ctx, []string{target}) },
+			func() error { return tx.StartTasks(ctx) },
+			func() error {
+				writeTestFile(t, root, target, "formatted target\n")
+				return nil
+			},
+			func() error { return tx.ObserveTasks(ctx) },
+			func() error { return tx.Restage(ctx, []string{target}) },
+		} {
+			if err := step(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := Recover(ctx, repo, false)
+		if err != nil || got.State != "restored" {
+			t.Fatalf("pattern-path recovery = %+v, %v; want restored", got, err)
+		}
+		if got := indexContent(t, repo, target); got != "staged target\n" {
+			t.Fatalf("restored target index = %q, want original staged target", got)
+		}
+		if got := readTestFile(t, root, target); got != "staged target\n" {
+			t.Fatalf("restored target worktree = %q, want original staged target", got)
+		}
+		if got := indexContent(t, repo, neighbor); got != "staged neighbor\n" {
+			t.Fatalf("neighboring index content = %q, want unchanged staged neighbor", got)
+		}
+		if got := runGit(t, repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", neighbor); !bytes.Equal(got, neighborEntry) {
+			t.Fatalf("neighboring staged entry changed during recovery: %q -> %q", neighborEntry, got)
+		}
+		if got := readTestFile(t, root, neighbor); got != "unstaged neighbor\n" {
+			t.Fatalf("neighboring worktree = %q, want untouched unstaged bytes", got)
+		}
+	})
+
+	t.Run("post_commit_reconciliation", func(t *testing.T) {
+		f := newPostCommitInterruptionFixture(t, []string{target}, []string{neighbor})
+		recordPostCommitPair(t, f, nil)
+		neighborEntry := runGit(t, f.Repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", neighbor)
+		neighborWorktree := readTestFile(t, f.Root, neighbor)
+
+		got, err := Recover(ctx, f.Repo, false)
+		if err != nil || got.State != "committed" {
+			t.Fatalf("pattern-path post-commit recovery = %+v, %v; want committed", got, err)
+		}
+		if content := indexContent(t, f.Repo, target); content != "formatted "+target+"\n" {
+			t.Fatalf("reconciled target index = %q, want formatted bytes", content)
+		}
+		if content := indexContent(t, f.Repo, neighbor); content != "staged "+neighbor+"\n" {
+			t.Fatalf("neighboring index content = %q, want unchanged staged bytes", content)
+		}
+		if after := runGit(t, f.Repo, "--literal-pathspecs", "ls-files", "-z", "-s", "--", neighbor); !bytes.Equal(after, neighborEntry) {
+			t.Fatalf("neighboring staged entry changed during reconciliation: %q -> %q", neighborEntry, after)
+		}
+		if got := readTestFile(t, f.Root, neighbor); got != neighborWorktree {
+			t.Fatalf("neighboring worktree changed during reconciliation: %q -> %q", neighborWorktree, got)
+		}
+		requirePostCommitJournalRemoved(t, f)
+	})
+}
+
 func TestBeginRejectsResolvedMetadataEscape(t *testing.T) {
 	root, repo := testRepo(t)
 	writeTestFile(t, root, "a.txt", "original\n")

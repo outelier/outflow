@@ -244,7 +244,7 @@ func (t *Transaction) preparePartials(ctx context.Context, matched []string, ent
 		return nil, nil
 	}
 	prefix := filepath.ToSlash(baseDir) + "/"
-	if _, err := t.git(ctx, &input, "", "checkout-index", "--force", "--quiet", "-z", "--stdin", "--prefix="+prefix); err != nil {
+	if _, err := t.git(ctx, &input, "", "--literal-pathspecs", "checkout-index", "--force", "--quiet", "-z", "--stdin", "--prefix="+prefix); err != nil {
 		return nil, fmt.Errorf("materialize staged base: %w", err)
 	}
 

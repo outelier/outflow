@@ -83,6 +83,9 @@ func PostCommit(ctx context.Context, repo gitx.Repository, export string, author
 	if journal.Phase != PhaseAwaitingPostCommit || !journal.ParentPrepared || journal.IndexRole != IndexTemporaryCommit || !temporaryCommitPath(repo, journal.Original.IndexPath) {
 		return recoveryf("journal at %s is not a verified path-limited handoff; do not overwrite it", t.journalPath)
 	}
+	if (journal.PostCommitIndex == "") != (journal.PostCommitHead == "") {
+		return recoveryf("post-commit journal at %s has an incomplete recorded destination/HEAD pair", t.journalPath)
+	}
 	index, err := resolvePostCommitIndex(repo, export)
 	if err != nil {
 		return err
@@ -95,8 +98,13 @@ func PostCommit(ctx context.Context, repo gitx.Repository, export string, author
 	if err != nil {
 		return err
 	}
-	journal.PostCommitIndex = index
-	journal.PostCommitHead = head
+	candidate := journal
+	candidate.PostCommitIndex = index
+	candidate.PostCommitHead = head
+	if _, err := t.postCommitComparison(ctx, candidate); err != nil {
+		return err
+	}
+	journal = candidate
 	if err := writePostCommitJournal(t.journalPath, journal); err != nil {
 		return recoveryf("record post-commit destination: %v", err)
 	}
@@ -203,8 +211,20 @@ func (t *Transaction) admitJournal(journal Journal) error {
 
 func (t *Transaction) postCommitComparison(ctx context.Context, journal Journal) (func(context.Context) ([]IndexEntry, error), error) {
 	t.IndexPath = journal.PostCommitIndex
+	if journal.PostCommitIndex == "" || journal.PostCommitHead == "" {
+		return nil, recoveryf("post-commit journal lacks a complete recorded destination/HEAD pair")
+	}
+	if !filepath.IsAbs(journal.PostCommitIndex) || journal.PostCommitIndex != filepath.Clean(journal.PostCommitIndex) || IsLockPath(journal.PostCommitIndex) {
+		return nil, recoveryf("unsafe recorded post-commit destination index %q", journal.PostCommitIndex)
+	}
+	if validateIndexOID(journal.PostCommitHead) != nil {
+		return nil, recoveryf("post-commit journal lacks a valid recorded HEAD")
+	}
 	if journal.Verified == nil || validateIndexOID(journal.CommitTree) != nil {
 		return nil, recoveryf("post-commit journal lacks a verified commit tree and entries")
+	}
+	if journal.Intended == nil {
+		return nil, recoveryf("post-commit journal lacks a verified intended checkpoint")
 	}
 	paths, err := validateMatched(journal.Files)
 	if err != nil || len(paths) == 0 || !slices.Equal(paths, journal.Files) {
@@ -214,7 +234,10 @@ func (t *Transaction) postCommitComparison(ctx context.Context, journal Journal)
 	if err != nil {
 		return nil, err
 	}
-	after, err := checkpointEntries(*journal.Verified, paths)
+	if _, err := checkpointEntries(*journal.Verified, paths); err != nil {
+		return nil, err
+	}
+	after, err := checkpointEntries(*journal.Intended, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -230,6 +253,9 @@ func (t *Transaction) postCommitComparison(ctx context.Context, journal Journal)
 }
 
 func (t *Transaction) finishPostCommit(ctx context.Context, journal Journal) error {
+	if journal.PostCommitIndex == "" || journal.PostCommitHead == "" {
+		return recoveryf("post-commit reconciliation requires a complete recorded destination/HEAD pair")
+	}
 	compare, err := t.postCommitComparison(ctx, journal)
 	if err != nil {
 		return err
@@ -274,12 +300,13 @@ func (t *Transaction) verifyPostCommitHead(ctx context.Context, journal Journal)
 	if err != nil || tree != journal.CommitTree {
 		return "", recoveryf("new HEAD does not match the verified path-limited commit tree: %v", err)
 	}
-	if journal.PostCommitHead != "" || strings.TrimSpace(parents) == journal.Original.Head {
+	parents = strings.TrimSpace(parents)
+	if parents == journal.Original.Head {
 		return head, nil
 	}
 	// Git also permits path-limited amend; it keeps the original parents.
 	originalParents, err := t.git(ctx, nil, "", "--no-replace-objects", "show", "-s", "--format=%P", "--no-notes", "--no-show-signature", journal.Original.Head)
-	if err != nil || strings.TrimSpace(parents) != strings.TrimSpace(string(originalParents)) {
+	if err != nil || parents != strings.TrimSpace(string(originalParents)) {
 		return "", recoveryf("new HEAD has unexpected parents after path-limited commit: %v", err)
 	}
 	return head, nil

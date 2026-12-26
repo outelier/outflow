@@ -74,7 +74,7 @@ func requirePathLimitedHooks(ctx context.Context, repo gitx.Repository) error {
 func prepareRunOnStagedPlan(ctx context.Context, inv cli.Invocation, repository gitx.Repository, loaded config.Config, options runOnStagedOptions) error {
 	files, err := runonstaged.Discover(ctx, repository)
 	if err != nil {
-		return err
+		return runOnStagedRunError(err)
 	}
 	plan, err := runonstaged.BuildPlan(ctx, repository, loaded, files, options.scopes, options.serial, runtime.GOOS)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -173,6 +174,101 @@ func TestRunOnStagedExitCodesForInvalidConfigDiscoveryAndPlan(t *testing.T) {
 	}
 	if result := runCLI(t, corrupt, plainConfig, "--dry-run", "run-on-staged"); result.code != cli.ExitError {
 		t.Fatalf("run-on-staged discovery exit = %d, want %d (%s)", result.code, cli.ExitError, result.err)
+	}
+}
+
+// isInvalidFilenameRepresentabilityError recognizes only the filesystem
+// refusal to encode raw invalid UTF-8 filename bytes. Windows skips earlier with
+// its own explicit UTF-16 representability rationale; every other write error is an
+// unrelated setup failure and must fail the test.
+func isInvalidFilenameRepresentabilityError(goos string, err error) bool {
+	return goos != "windows" && errors.Is(err, syscall.EILSEQ)
+}
+
+func TestInvalidFilenameRepresentabilityClassification(t *testing.T) {
+	representability := &os.PathError{Op: "open", Path: "bad", Err: syscall.EILSEQ}
+	cases := []struct {
+		name string
+		goos string
+		err  error
+		want bool
+	}{
+		{name: "darwin EILSEQ", goos: "darwin", err: representability, want: true},
+		{name: "linux wrapped EILSEQ", goos: "linux", err: fmt.Errorf("open staged path: %w", representability), want: true},
+		{name: "windows EILSEQ is handled by explicit platform skip", goos: "windows", err: representability, want: false},
+		{name: "permission denied", goos: "darwin", err: &os.PathError{Op: "open", Path: "bad", Err: syscall.EACCES}, want: false},
+		{name: "wrapped permission denied", goos: "linux", err: fmt.Errorf("setup: %w", &os.PathError{Op: "open", Path: "bad", Err: syscall.EACCES}), want: false},
+		{name: "io failure", goos: "darwin", err: &os.PathError{Op: "write", Path: "bad", Err: syscall.EIO}, want: false},
+		{name: "permission sentinel", goos: "darwin", err: os.ErrPermission, want: false},
+		{name: "unrelated error", goos: "linux", err: errors.New("unrelated setup failure"), want: false},
+		{name: "nil error", goos: "darwin", err: nil, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isInvalidFilenameRepresentabilityError(tc.goos, tc.err); got != tc.want {
+				t.Fatalf("isInvalidFilenameRepresentabilityError(%q, %v) = %t, want %t", tc.goos, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunOnStagedRejectsInvalidUTF8StagedPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows UTF-16 filenames cannot represent raw invalid UTF-8 staged filename bytes")
+	}
+	for _, dryRun := range []bool{true, false} {
+		name := "real"
+		if dryRun {
+			name = "dry"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := initRepository(t)
+			invalid := string([]byte{'b', 'a', 'd', 0xff, '.', 't', 'x', 't'})
+			invalidPath := filepath.Join(dir, invalid)
+			if err := os.MkdirAll(filepath.Dir(invalidPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(invalidPath, []byte("invalid base\n"), 0o644); err != nil {
+				if isInvalidFilenameRepresentabilityError(runtime.GOOS, err) {
+					t.Skipf("filesystem cannot represent raw invalid UTF-8 staged filename bytes: %v", err)
+				}
+				t.Fatalf("create raw invalid UTF-8 staged filename: %v", err)
+			}
+			writeRepoFile(t, dir, "valid.txt", "valid base\n")
+			runGit(t, dir, "add", "--", invalid, "valid.txt")
+			configPath := writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), "version: 1\nrun-on-staged:\n  tasks:\n    - name: probe\n      include: [\"**/*\"]\n      commands: [[git, status]]\n")
+			indexPath := repositoryGitPath(t, dir, "index")
+			validPath := filepath.Join(dir, "valid.txt")
+			indexBefore, indexPresent, _ := readFileIfExists(t, indexPath)
+			invalidBefore, invalidPresent, _ := readFileIfExists(t, invalidPath)
+			validBefore, validPresent, _ := readFileIfExists(t, validPath)
+			runRoot := repositoryGitPath(t, dir, ".outflow/run-on-staged")
+			args := []string{"--json"}
+			if dryRun {
+				args = append(args, "--dry-run")
+			}
+			args = append(args, "run-on-staged")
+
+			result := runCLI(t, dir, configPath, args...)
+			if result.code != cli.ExitUsage {
+				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitUsage, result.out, result.err)
+			}
+			if strings.Contains(result.out+result.err, "\ufffd") {
+				t.Fatalf("diagnostic or output lossily replaced the invalid staged path: stdout=%q stderr=%q", result.out, result.err)
+			}
+			assertUnchanged(t, indexPath, indexBefore, indexPresent)
+			assertUnchanged(t, invalidPath, invalidBefore, invalidPresent)
+			assertUnchanged(t, validPath, validBefore, validPresent)
+			for _, evidence := range []string{
+				filepath.Join(runRoot, ".lock"),
+				filepath.Join(runRoot, "journal.json"),
+				filepath.Join(runRoot, "txn"),
+			} {
+				if _, err := os.Lstat(evidence); !os.IsNotExist(err) {
+					t.Fatalf("invalid UTF-8 discovery created transaction evidence %q: %v", evidence, err)
+				}
+			}
+		})
 	}
 }
 
