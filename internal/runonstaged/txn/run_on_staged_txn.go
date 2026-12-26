@@ -35,21 +35,57 @@ func restoreConflictf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrRestoreConflict, fmt.Sprintf(format, args...))
 }
 
+// rollbackProofError classifies a rollback proof failure as an unsafe recovery
+// state while preserving an already recovery-classified error and the
+// underlying diagnostic.
+func rollbackProofError(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrRecoveryRequired) {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %v", ErrRecoveryRequired, operation, err)
+}
+
+// rollbackCleanupError marks a cleanup or lease-close failure after Rollback
+// proved restoration. The error remains operational while callers can still
+// report the proven restoration outcome in the run summary.
+type rollbackCleanupError struct {
+	err error
+}
+
+func (e *rollbackCleanupError) Error() string {
+	return e.err.Error()
+}
+
+func (e *rollbackCleanupError) Unwrap() error {
+	return e.err
+}
+
+func (e *rollbackCleanupError) RollbackRestored() bool {
+	return true
+}
+
 // Fault-injection seams keep the operating-system and Git failure paths
 // deterministic on every host. Production always runs the real implementation;
 // a test replaces one value for a single call and restores it. These are
 // variables, not decisions, so they add no coverage outcomes.
 var (
-	mkdirAllFn                = os.MkdirAll
-	readFileFn                = os.ReadFile
-	hashFileFn                = hashFile
-	persistJournalFn          = persistJournal
-	syncDirIfExistsFn         = syncDirIfExists
-	snapshotWorktreeFn        = (*Transaction).snapshotWorktree
-	fileModeFn                = (*Transaction).fileModeRespected
-	lstatMetadataFileFn       = os.Lstat
-	acquireTransactionLeaseFn = lockx.Acquire
+	mkdirAllFn          = os.MkdirAll
+	readFileFn          = os.ReadFile
+	hashFileFn          = hashFile
+	persistJournalFn    = persistJournal
+	syncDirIfExistsFn   = syncDirIfExists
+	snapshotWorktreeFn  = (*Transaction).snapshotWorktree
+	fileModeFn          = (*Transaction).fileModeRespected
+	lstatMetadataFileFn = os.Lstat
 )
+
+// TransactionLeaseAcquire is the transaction lease-acquisition seam.
+// Production uses lockx.Acquire; tests may substitute a wrapper to observe a
+// Close error after the lease is released.
+var TransactionLeaseAcquire = lockx.Acquire
 
 // Transaction is one effective-index transaction. A temporary commit leaves
 // its verified journal for the post-commit companion.
@@ -137,7 +173,7 @@ func Begin(ctx context.Context, repo gitx.Repository, id string) (*Transaction, 
 		return nil, err
 	}
 
-	lease, err := acquireTransactionLeaseFn(lockPath, "outflow run-on-staged")
+	lease, err := TransactionLeaseAcquire(lockPath, "outflow run-on-staged")
 	if err != nil {
 		if errors.Is(err, lockx.ErrHeld) {
 			return nil, fmt.Errorf("acquire transaction lease (wait for the holder; do not remove the lock): %w", err)
@@ -669,10 +705,10 @@ func (t *Transaction) Rollback(ctx context.Context, cause error) error {
 		return err
 	}
 	// The index must already be the original one. Do not write it.
-	if err := t.checkProtected(ctx, t.Original); err != nil {
+	if err := rollbackProofError("check protected state before rollback", t.checkProtected(ctx, t.Original)); err != nil {
 		return err
 	}
-	if err := t.verifyMatchedWorktree(ctx, t.Verified); err != nil {
+	if err := rollbackProofError("verify matched worktree before rollback", t.verifyMatchedWorktree(ctx, t.Verified)); err != nil {
 		return err
 	}
 	intended := cloneCheckpoint(t.Original)
@@ -683,7 +719,7 @@ func (t *Transaction) Rollback(ctx context.Context, cause error) error {
 		return recoveryf("restore original matched worktree: %v", err)
 	}
 	restored, err := t.snapshotWorktree(ctx, t.matched)
-	if err != nil {
+	if err := rollbackProofError("snapshot restored worktree", err); err != nil {
 		return err
 	}
 	if !equalMaps(restored.Worktree, t.Original.Worktree) {
@@ -692,14 +728,17 @@ func (t *Transaction) Rollback(ctx context.Context, cause error) error {
 	if !equalMaps(restored.Perms, t.Original.Perms) {
 		return recoveryf("rollback did not restore the exact original worktree permissions")
 	}
-	if err := t.checkProtected(ctx, t.Original); err != nil {
+	if err := rollbackProofError("check protected state after restoration", t.checkProtected(ctx, t.Original)); err != nil {
 		return err
 	}
 	if err := t.cleanup(); err != nil {
-		return err
+		return &rollbackCleanupError{err: err}
 	}
 	t.finished = true
-	return t.Close()
+	if err := t.Close(); err != nil {
+		return &rollbackCleanupError{err: err}
+	}
+	return nil
 }
 
 // Close releases the transaction lease only. It never removes the journal,

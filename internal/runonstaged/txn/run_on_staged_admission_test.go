@@ -490,7 +490,7 @@ func TestBeginRefusesUnsafeTransactionLock(t *testing.T) {
 			t.Fatal(err)
 		}
 		called := false
-		restore := replaceSeam(&acquireTransactionLeaseFn, func(path, command string) (io.Closer, error) {
+		restore := replaceSeam(&TransactionLeaseAcquire, func(path, command string) (io.Closer, error) {
 			called = true
 			if path != f.lockPath {
 				t.Errorf("acquire seam path = %q, want %q", path, f.lockPath)

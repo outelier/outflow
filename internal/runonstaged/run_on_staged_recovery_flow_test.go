@@ -153,11 +153,8 @@ func TestRunRollbackRefusalRetainsRecoveryData(t *testing.T) {
 	if !errors.Is(err, txn.ErrRecoveryRequired) {
 		t.Fatalf("Run error = %v, want ErrRecoveryRequired", err)
 	}
-	if summary.RolledBack {
-		t.Fatalf("RolledBack = true, want refusal; summary = %#v", summary)
-	}
-	if len(summary.Tasks) != 1 || summary.Tasks[0].Status != StatusFailed {
-		t.Fatalf("task summary = %#v, want one failed task", summary.Tasks)
+	if len(summary.Files) != 0 || len(summary.Tasks) != 0 || len(summary.Restaged) != 0 || summary.RolledBack {
+		t.Fatalf("summary = %#v, want no run summary for a proof refusal", summary)
 	}
 	if got := indexOIDAt(t, repo, repo.IndexPath, "a.txt"); got != before {
 		t.Fatalf("index changed: %q -> %q", before, got)
@@ -185,11 +182,8 @@ func TestRunRestoreConflictCleanupRefusal(t *testing.T) {
 	if !errors.Is(err, txn.ErrRecoveryRequired) {
 		t.Fatalf("Run error = %v, want ErrRecoveryRequired", err)
 	}
-	if summary.RolledBack {
-		t.Fatalf("RolledBack = true, want refusal; summary = %#v", summary)
-	}
-	if len(summary.Tasks) != 1 || summary.Tasks[0].Status != StatusPassed {
-		t.Fatalf("task summary = %#v, want one passed task", summary.Tasks)
+	if len(summary.Files) != 0 || len(summary.Tasks) != 0 || len(summary.Restaged) != 0 || summary.RolledBack {
+		t.Fatalf("summary = %#v, want no run summary for a proof refusal", summary)
 	}
 	if got := indexOIDAt(t, repo, repo.IndexPath, "a.txt"); got != before {
 		t.Fatalf("index changed before restage: %q -> %q", before, got)

@@ -36,8 +36,9 @@ type RunOptions struct {
 
 // Summary is the deterministic result of a run. Files is the scoped staged set,
 // Tasks follows plan declaration order, Restaged lists the verified matched
-// paths whose effective-index entry actually changed, and RolledBack reports
-// a verified restore after a task failure or reconciliation conflict.
+// paths whose effective-index entry actually changed, and RolledBack reports a
+// verified restore whose cleanup and lease close also completed after a task
+// failure or reconciliation conflict.
 type Summary struct {
 	Files      []string      `json:"files"`
 	Tasks      []TaskSummary `json:"tasks"`
@@ -83,14 +84,14 @@ func Run(ctx context.Context, repo gitx.Repository, cfg config.Config, opts RunO
 	plan, err = planRun(ctx, repo, cfg, opts)
 	if err != nil {
 		if rollbackErr := cleanupRollback(ctx, transaction, err); rollbackErr != nil {
-			return Summary{}, rollbackErr
+			return rollbackFailureSummary(summary, rollbackErr)
 		}
 		return Summary{}, err
 	}
 	summary.Files = append([]string{}, plan.Files...)
 	if len(plan.Tasks) == 0 {
 		if rollbackErr := cleanupRollback(ctx, transaction, nil); rollbackErr != nil {
-			return Summary{}, rollbackErr
+			return rollbackFailureSummary(summary, rollbackErr)
 		}
 		return summary, nil
 	}
@@ -118,7 +119,7 @@ func Run(ctx context.Context, repo gitx.Repository, cfg config.Config, opts RunO
 			return summary, err
 		}
 		if err := transaction.Rollback(cleanupCtx, taskErr); err != nil {
-			return summary, err
+			return rollbackFailureSummary(summary, err)
 		}
 		summary.RolledBack = true
 		return summary, taskErr
@@ -130,7 +131,7 @@ func Run(ctx context.Context, repo gitx.Repository, cfg config.Config, opts RunO
 	if err := transaction.Restage(ctx, matched); err != nil {
 		if errors.Is(err, txn.ErrRestoreConflict) || errors.Is(err, txn.ErrEmptyStagedResult) {
 			if rollbackErr := cleanupRollback(ctx, transaction, err); rollbackErr != nil {
-				return summary, rollbackErr
+				return rollbackFailureSummary(summary, rollbackErr)
 			}
 			summary.RolledBack = true
 		}
@@ -155,6 +156,17 @@ func cleanupRollback(ctx context.Context, transaction *txn.Transaction, cause er
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	return transaction.Rollback(cleanupCtx, cause)
+}
+
+// rollbackFailureSummary keeps the summary only when Rollback proved
+// restoration before its cleanup or lease-close failure. Proof and restoration
+// persistence failures produce no run summary.
+func rollbackFailureSummary(summary Summary, err error) (Summary, error) {
+	var restored interface{ RollbackRestored() bool }
+	if errors.As(err, &restored) && restored.RollbackRestored() {
+		return summary, err
+	}
+	return Summary{}, err
 }
 
 // planRun discovers against the effective index and builds the deterministic

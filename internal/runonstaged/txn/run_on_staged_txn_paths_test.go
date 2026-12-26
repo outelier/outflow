@@ -10,6 +10,7 @@ package txn
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -266,23 +267,50 @@ func TestRestoreUnstagedEvidenceFailures(t *testing.T) {
 	}
 }
 
-// TestRollbackEvidenceFailures covers the post-restore snapshot error, exact
-// content and permission mismatches, and a protected-state read failure after
-// restoration. Every refusal retains the restoring phase and recovery evidence.
+// TestRollbackEvidenceFailures covers rollback proof read, snapshot, and
+// verification failures before and after restoration. Every refusal returns a
+// recovery-required error, reports no successful rollback, and retains the
+// durable evidence at the last completed phase.
 func TestRollbackEvidenceFailures(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name    string
-		install func(t *testing.T, root string, tx *Transaction)
-		want    string
-		recover bool
+		name          string
+		install       func(t *testing.T, root string, tx *Transaction)
+		want          string
+		recover       bool
+		wantPhase     string
+		obstructIndex bool
+		worktreeDir   bool
 	}{
 		{
-			name: "worktree snapshot",
+			name: "pre-restore protected index read",
+			install: func(t *testing.T, root string, tx *Transaction) {
+				// Replace the effective index with a directory while the pre-restore
+				// protected ref probe runs, before the direct index read.
+				fakeGitAt(t, "obstruct-at", fakeGitCommand("symbolic-ref", "--quiet", "HEAD"), 1, nil)
+			},
+			recover:       true,
+			wantPhase:     PhasePrepared,
+			obstructIndex: true,
+		},
+		{
+			name: "pre-restore merge metadata read",
+			install: func(t *testing.T, root string, tx *Transaction) {
+				if err := os.Mkdir(filepath.Join(tx.Repo.GitDir, "MERGE_HEAD"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+			recover:   true,
+			wantPhase: PhasePrepared,
+		},
+		{
+			name: "post-restore snapshot",
 			install: func(t *testing.T, root string, tx *Transaction) {
 				fakeGitAt(t, "fail-at", fakeGitCommand("hash-object"), 3, nil)
 			},
-			want: "hash worktree path",
+			want:      "hash worktree path",
+			recover:   true,
+			wantPhase: PhaseRestoring,
 		},
 		{
 			name: "content mismatch",
@@ -290,8 +318,9 @@ func TestRollbackEvidenceFailures(t *testing.T) {
 				fakeGitAt(t, "bogus-at", fakeGitCommand("hash-object"), 3,
 					map[string]string{fakeGitOIDEnv: strings.Repeat("d", 40)})
 			},
-			want:    "exact original worktree fingerprint",
-			recover: true,
+			want:      "exact original worktree fingerprint",
+			recover:   true,
+			wantPhase: PhaseRestoring,
 		},
 		{
 			name: "permission mismatch",
@@ -304,11 +333,12 @@ func TestRollbackEvidenceFailures(t *testing.T) {
 					fakeGitChmodPathEnv: path,
 				})
 			},
-			want:    "exact original worktree permissions",
-			recover: true,
+			want:      "exact original worktree permissions",
+			recover:   true,
+			wantPhase: PhaseRestoring,
 		},
 		{
-			name: "protected read after restore",
+			name: "post-restore protected index read",
 			install: func(t *testing.T, root string, tx *Transaction) {
 				// Replace the effective index with an empty directory while the final
 				// protected ref probe runs, after the first protected check and the
@@ -317,7 +347,25 @@ func TestRollbackEvidenceFailures(t *testing.T) {
 				// enforced on Windows.
 				fakeGitAt(t, "obstruct-at", fakeGitCommand("symbolic-ref", "--quiet", "HEAD"), 2, nil)
 			},
-			want: "",
+			recover:       true,
+			wantPhase:     PhaseRestoring,
+			obstructIndex: true,
+		},
+		{
+			name: "structural refusal",
+			install: func(t *testing.T, root string, tx *Transaction) {
+				path := filepath.Join(root, "a.txt")
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want:        "not a regular file",
+			recover:     true,
+			wantPhase:   PhasePrepared,
+			worktreeDir: true,
 		},
 	}
 	for _, tc := range cases {
@@ -333,24 +381,78 @@ func TestRollbackEvidenceFailures(t *testing.T) {
 			} else {
 				requirePlainFailure(t, err, tc.want)
 			}
-			phaseRequireEvidence(t, tx, *tx.Repo, PhaseRestoring)
-			if tc.name != "protected read after restore" {
-				if got := indexSnapshot(t, tx); got != indexBefore {
-					t.Fatalf("rollback failure changed the effective index: %s -> %s", indexBefore, got)
+			phaseRequireEvidence(t, tx, *tx.Repo, tc.wantPhase)
+			if tc.obstructIndex {
+				if err := os.RemoveAll(tx.IndexPath); err != nil {
+					// The obstructing directory replaced the effective index, so drop it
+					// before the fixture is removed.
+					t.Fatal(err)
 				}
-			} else if err := os.RemoveAll(tx.IndexPath); err != nil {
-				// The obstructing directory replaced the effective index, so drop it
-				// before the fixture is removed.
-				t.Fatal(err)
+			} else if got := indexSnapshot(t, tx); got != indexBefore {
+				t.Fatalf("rollback failure changed the effective index: %s -> %s", indexBefore, got)
 			}
 			if got := fileSHA(t, tx.backupPath); got != backupBefore {
 				t.Fatalf("rollback failure changed the index backup: %s -> %s", backupBefore, got)
 			}
-			if got := readTestFile(t, root, "a.txt"); got != "original\n" {
+			if tc.worktreeDir {
+				info, err := os.Lstat(filepath.Join(root, "a.txt"))
+				if err != nil || !info.IsDir() {
+					t.Fatalf("rollback failure changed the obstructing directory = %v, %v", info, err)
+				}
+			} else if got := readTestFile(t, root, "a.txt"); got != "original\n" {
 				t.Fatalf("rollback failure changed the matched content: %q", got)
 			}
 		})
 	}
+}
+
+// TestRollbackLeaseCloseFailure proves a lease-close failure after restoration
+// and cleanup stays operational while marking restoration as proven.
+func TestRollbackLeaseCloseFailure(t *testing.T) {
+	ctx := context.Background()
+	root, _, tx := phasePrepared(t, "rollback-lease-close-failure")
+	if err := tx.StartTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, "a.txt", "task output\n")
+	if err := tx.ObserveTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	realLease := tx.Lease
+	tx.Lease = &closeFailureLease{Closer: realLease, err: errors.New("injected lease clear failure")}
+
+	err := tx.Rollback(ctx, errors.New("task failed"))
+	requirePlainFailure(t, err, "injected lease clear failure")
+	var restored interface{ RollbackRestored() bool }
+	if !errors.As(err, &restored) || !restored.RollbackRestored() {
+		t.Fatalf("Rollback error = %v, want restoration-proven marker", err)
+	}
+	if !tx.finished {
+		t.Fatal("Rollback did not mark a proven restoration finished")
+	}
+	if tx.Lease != nil {
+		t.Fatal("Rollback retained a lease after Close reported failure")
+	}
+	if got := readTestFile(t, root, "a.txt"); got != "original\n" {
+		t.Fatalf("rollback worktree = %q, want the exact original", got)
+	}
+	for _, path := range []string{journalPath(t, *tx.Repo), tx.backupPath, tx.Dir} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rollback cleanup left %s: %v", path, err)
+		}
+	}
+}
+
+type closeFailureLease struct {
+	io.Closer
+	err error
+}
+
+func (l *closeFailureLease) Close() error {
+	if err := l.Closer.Close(); err != nil {
+		return err
+	}
+	return l.err
 }
 
 // TestHeadRefLookupClassification covers every outcome of the show-ref probe

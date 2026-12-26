@@ -895,7 +895,12 @@ func TestRollbackRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		blockTransactionCleanup(t, tx.Dir)
-		requirePlainFailure(t, tx.Rollback(ctx, errors.New("task failed")), "")
+		err := tx.Rollback(ctx, errors.New("task failed"))
+		requirePlainFailure(t, err, "")
+		var restored interface{ RollbackRestored() bool }
+		if !errors.As(err, &restored) || !restored.RollbackRestored() {
+			t.Fatalf("Rollback error = %v, want restoration-proven marker", err)
+		}
 		requireJournalPhase(t, tx, PhaseRestoring)
 		if got := readTestFile(t, root, "a.txt"); got != "original\n" {
 			t.Fatalf("rollback worktree = %q, want the exact original", got)

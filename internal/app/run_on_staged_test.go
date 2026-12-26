@@ -326,6 +326,241 @@ func TestRunOnStagedRealRunTaskFailureIsExitOne(t *testing.T) {
 	}
 }
 
+func TestRunOnStagedRollbackProofFailureExitThree(t *testing.T) {
+	dir := initRepository(t)
+	writeRepoFile(t, dir, "a.txt", "base\n")
+	runGit(t, dir, "add", "--", "a.txt")
+	indexBefore, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+	configPath := rollbackOutcomeConfig(t)
+
+	result := runOnStagedWithBarrier(t, dir, configPath, []string{"hash-object", "--no-filters", "--", "a.txt"}, 6, func() error {
+		phase, err := onStagedJournalPhase(journal)
+		if err != nil {
+			return err
+		}
+		if phase != txn.PhaseRunning {
+			return fmt.Errorf("journal phase at rollback proof barrier = %q, want %q", phase, txn.PhaseRunning)
+		}
+		if got := readRepoFile(t, dir, "a.txt"); got != "formatted\n" {
+			return fmt.Errorf("worktree at rollback proof barrier = %q, want task output", got)
+		}
+		return os.WriteFile(filepath.Join(dir, "a.txt"), []byte("drifted\n"), 0o644)
+	})
+	if result.code != cli.ExitRecovery {
+		t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitRecovery, result.out, result.err)
+	}
+	if result.out != recoveryRequiredEnvelope {
+		t.Fatalf("stdout = %q, want %q", result.out, recoveryRequiredEnvelope)
+	}
+	if strings.Contains(result.out, "rolled_back") {
+		t.Fatalf("stdout = %q, reported a rollback summary", result.out)
+	}
+	if !strings.Contains(result.err, "transaction recovery required") || !strings.Contains(result.err, "content changed") {
+		t.Fatalf("stderr = %q, want proof-failure diagnostic", result.err)
+	}
+	indexAfter, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+	if err != nil || !bytes.Equal(indexBefore, indexAfter) {
+		t.Fatalf("proof failure changed the effective index: %v", err)
+	}
+	if got := readRepoFile(t, dir, "a.txt"); got != "drifted\n" {
+		t.Fatalf("worktree = %q, want unrolled proof-failure state", got)
+	}
+	if phase, err := onStagedJournalPhase(journal); err != nil || phase != txn.PhaseRunning {
+		t.Fatalf("journal phase = %q, %v; want %q", phase, err, txn.PhaseRunning)
+	}
+	backups, err := filepath.Glob(filepath.Join(repositoryGitPath(t, dir, ".outflow/run-on-staged/txn"), "*", "index.backup"))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("retained index backups = %q, %v; want one", backups, err)
+	}
+}
+
+func TestRunOnStagedRestoringPersistFailureExitOne(t *testing.T) {
+	dir := initRepository(t)
+	writeRepoFile(t, dir, "a.txt", "base\n")
+	runGit(t, dir, "add", "--", "a.txt")
+	indexBefore, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+	configPath := rollbackOutcomeConfig(t)
+
+	result := runOnStagedWithBarrier(t, dir, configPath, []string{"hash-object", "--no-filters", "--", "a.txt"}, 6, func() error {
+		phase, err := onStagedJournalPhase(journal)
+		if err != nil {
+			return err
+		}
+		if phase != txn.PhaseRunning {
+			return fmt.Errorf("journal phase at persist barrier = %q, want %q", phase, txn.PhaseRunning)
+		}
+		if got := readRepoFile(t, dir, "a.txt"); got != "formatted\n" {
+			return fmt.Errorf("worktree at persist barrier = %q, want task output", got)
+		}
+		if runtime.GOOS == "windows" {
+			if err := os.Chmod(journal, 0o444); err != nil {
+				return err
+			}
+			t.Cleanup(func() { _ = os.Chmod(journal, 0o600) })
+			return nil
+		}
+		journalDir := filepath.Dir(journal)
+		if err := os.Chmod(journalDir, 0o555); err != nil {
+			return err
+		}
+		t.Cleanup(func() { _ = os.Chmod(journalDir, 0o755) })
+		return nil
+	})
+	if result.code != cli.ExitError {
+		t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitError, result.out, result.err)
+	}
+	if result.out != operationalEnvelope {
+		t.Fatalf("stdout = %q, want %q", result.out, operationalEnvelope)
+	}
+	if result.err == "" || strings.Contains(result.err, "transaction recovery required") {
+		t.Fatalf("stderr = %q, want an operational persistence diagnostic", result.err)
+	}
+	indexAfter, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+	if err != nil || !bytes.Equal(indexBefore, indexAfter) {
+		t.Fatalf("persist failure changed the effective index: %v", err)
+	}
+	if got := readRepoFile(t, dir, "a.txt"); got != "formatted\n" {
+		t.Fatalf("worktree = %q, want no restoration writes", got)
+	}
+	if phase, err := onStagedJournalPhase(journal); err != nil || phase != txn.PhaseRunning {
+		t.Fatalf("journal phase = %q, %v; want %q", phase, err, txn.PhaseRunning)
+	}
+	backups, err := filepath.Glob(filepath.Join(repositoryGitPath(t, dir, ".outflow/run-on-staged/txn"), "*", "index.backup"))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("retained index backups = %q, %v; want one", backups, err)
+	}
+}
+
+func TestRunOnStagedRollbackCleanupFailureExitOne(t *testing.T) {
+	t.Run("cleanup", func(t *testing.T) {
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "base\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		indexBefore, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+		configPath := rollbackOutcomeConfig(t)
+
+		result := runOnStagedWithBarrier(t, dir, configPath, []string{"hash-object", "--no-filters", "--", "a.txt"}, 7, func() error {
+			phase, err := onStagedJournalPhase(journal)
+			if err != nil {
+				return err
+			}
+			if phase != txn.PhaseRestoring {
+				return fmt.Errorf("journal phase at cleanup barrier = %q, want %q", phase, txn.PhaseRestoring)
+			}
+			if got := readRepoFile(t, dir, "a.txt"); got != "base\n" {
+				return fmt.Errorf("worktree at cleanup barrier = %q, want restored bytes", got)
+			}
+			if err := os.Remove(journal); err != nil {
+				return err
+			}
+			if err := os.Mkdir(journal, 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(journal, "keep"), []byte("keep\n"), 0o600)
+		})
+		if result.code != cli.ExitError {
+			t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitError, result.out, result.err)
+		}
+		assertRollbackOutcomeSummary(t, result.out)
+		if result.err == "" || strings.Contains(result.err, "transaction recovery required") {
+			t.Fatalf("stderr = %q, want an operational cleanup diagnostic", result.err)
+		}
+		indexAfter, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+		if err != nil || !bytes.Equal(indexBefore, indexAfter) {
+			t.Fatalf("cleanup failure changed the effective index: %v", err)
+		}
+		if got := readRepoFile(t, dir, "a.txt"); got != "base\n" {
+			t.Fatalf("worktree = %q, want proven restoration bytes despite rolled_back false", got)
+		}
+		backups, err := filepath.Glob(filepath.Join(repositoryGitPath(t, dir, ".outflow/run-on-staged/txn"), "*", "index.backup"))
+		if err != nil || len(backups) != 0 {
+			t.Fatalf("transaction directory evidence = %q, %v; want cleanup to have removed it", backups, err)
+		}
+		info, err := os.Lstat(journal)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("journal obstruction = %v, %v; want the injected directory", info, err)
+		}
+	})
+
+	t.Run("lease close metadata clear", func(t *testing.T) {
+		dir := initRepository(t)
+		writeRepoFile(t, dir, "a.txt", "base\n")
+		runGit(t, dir, "add", "--", "a.txt")
+		indexBefore, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := repositoryGitPath(t, dir, ".outflow/run-on-staged/journal.json")
+		lockPath := repositoryGitPath(t, dir, ".outflow/run-on-staged/.lock")
+		configPath := rollbackOutcomeConfig(t)
+
+		original := txn.TransactionLeaseAcquire
+		t.Cleanup(func() { txn.TransactionLeaseAcquire = original })
+		acquired, closed := false, false
+		txn.TransactionLeaseAcquire = func(path, command string) (io.Closer, error) {
+			if path != lockPath || command != "outflow run-on-staged" {
+				t.Errorf("TransactionLeaseAcquire(%q, %q), want (%q, %q)", path, command, lockPath, "outflow run-on-staged")
+			}
+			lease, err := lockx.Acquire(path, command)
+			if err != nil {
+				return nil, err
+			}
+			acquired = true
+			return &closeErrorLease{
+				Closer: lease,
+				closed: &closed,
+				err:    errors.New("injected Core Close metadata-clear failure"),
+			}, nil
+		}
+
+		result := runCLI(t, dir, configPath, "--json", "run-on-staged")
+		if result.code != cli.ExitError {
+			t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", result.code, cli.ExitError, result.out, result.err)
+		}
+		assertRollbackOutcomeSummary(t, result.out)
+		if !strings.Contains(result.err, "injected Core Close metadata-clear failure") {
+			t.Fatalf("stderr = %q, want the injected Close diagnostic", result.err)
+		}
+		if !acquired || !closed {
+			t.Fatalf("lease seam acquired=%t closed=%t, want both true", acquired, closed)
+		}
+		indexAfter, err := os.ReadFile(repositoryGitPath(t, dir, "index"))
+		if err != nil || !bytes.Equal(indexBefore, indexAfter) {
+			t.Fatalf("lease close failure changed the effective index: %v", err)
+		}
+		if got := readRepoFile(t, dir, "a.txt"); got != "base\n" {
+			t.Fatalf("worktree = %q, want proven restoration bytes despite rolled_back false", got)
+		}
+		if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("lease close failure left a journal: %v", err)
+		}
+		backups, err := filepath.Glob(filepath.Join(repositoryGitPath(t, dir, ".outflow/run-on-staged/txn"), "*", "index.backup"))
+		if err != nil || len(backups) != 0 {
+			t.Fatalf("transaction directory evidence = %q, %v; want cleanup to have removed it", backups, err)
+		}
+		info, err := os.Lstat(lockPath)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("lock file = %v, %v; want the cleared regular file", info, err)
+		}
+		metadata, err := os.ReadFile(lockPath)
+		if err != nil || len(metadata) != 0 {
+			t.Fatalf("lock metadata = %q, %v; want cleared after lease release", metadata, err)
+		}
+	})
+}
+
 func TestRunOnStagedUnsafeLockExitThree(t *testing.T) {
 	dir := initRepository(t)
 	writeRepoFile(t, dir, "a.txt", "a\n")
@@ -1179,6 +1414,122 @@ func (w *sequenceWriter) Write(data []byte) (int, error) {
 	}
 	w.remaining--
 	return len(data), nil
+}
+
+func rollbackOutcomeConfig(t *testing.T) string {
+	t.Helper()
+	return writeConfigAt(t, filepath.Join(t.TempDir(), "outflow.yaml"), fmt.Sprintf(`version: 1
+run-on-staged:
+  tasks:
+    - name: probe
+      include: ["a.txt"]
+      commands:
+        - %s
+        - %s
+`, pathLimitedHelperCommand(t, "format", "{files}"), pathLimitedHelperCommand(t, "reject")))
+}
+
+type barrierCLIResult struct {
+	code int
+	out  string
+	err  string
+}
+
+func runOnStagedWithBarrier(t *testing.T, dir, configPath string, tokens []string, at int, during func() error) barrierCLIResult {
+	t.Helper()
+	trigger := filepath.Join(t.TempDir(), "git-trigger")
+	continuePath := filepath.Join(t.TempDir(), "git-continue")
+	installAppFakeGitMatcher(t, tokens, at, trigger, continuePath)
+	done := make(chan barrierCLIResult, 1)
+	go func() {
+		r := runCLI(t, dir, configPath, "--json", "run-on-staged")
+		done <- barrierCLIResult{r.code, r.out, r.err}
+	}()
+	waitForFile(t, trigger)
+	release := func() error {
+		return os.WriteFile(continuePath, []byte("continue\n"), 0o600)
+	}
+	if err := during(); err != nil {
+		_ = release()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+		}
+		t.Fatal(err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(30 * time.Second):
+		t.Fatal("run-on-staged did not return after the Git barrier")
+	}
+	return barrierCLIResult{}
+}
+
+func onStagedJournalPhase(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var journal txn.Journal
+	if err := json.Unmarshal(data, &journal); err != nil {
+		return "", err
+	}
+	return journal.Phase, nil
+}
+
+func assertRollbackOutcomeSummary(t *testing.T, out string) {
+	t.Helper()
+	if out == recoveryRequiredEnvelope || out == operationalEnvelope {
+		t.Fatalf("stdout = %q, want the run summary, not a fixed error envelope", out)
+	}
+	var document struct {
+		SchemaVersion int      `json:"schema_version"`
+		Files         []string `json:"files"`
+		Tasks         []struct {
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			DurationMS *int64 `json:"duration_ms"`
+		} `json:"tasks"`
+		Restaged   []string `json:"restaged"`
+		RolledBack bool     `json:"rolled_back"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(out))
+	if err := decoder.Decode(&document); err != nil {
+		t.Fatalf("stdout is not a rollback summary: %q: %v", out, err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		t.Fatalf("stdout contains more than one JSON value: %v", err)
+	}
+	if document.SchemaVersion != 1 || len(document.Files) != 1 || document.Files[0] != "a.txt" {
+		t.Fatalf("summary document = %+v, want schema 1 and files [a.txt]", document)
+	}
+	if len(document.Tasks) != 1 || document.Tasks[0].Name != "probe" || document.Tasks[0].Status != "failed" || document.Tasks[0].DurationMS == nil {
+		t.Fatalf("summary tasks = %+v, want one failed probe with duration", document.Tasks)
+	}
+	if document.Restaged == nil || len(document.Restaged) != 0 || document.RolledBack {
+		t.Fatalf("summary rollback fields = restaged %v rolled_back %t, want empty restaged and false", document.Restaged, document.RolledBack)
+	}
+}
+
+type closeErrorLease struct {
+	io.Closer
+	closed *bool
+	err    error
+}
+
+func (l *closeErrorLease) Close() error {
+	if err := l.Closer.Close(); err != nil {
+		return err
+	}
+	if l.closed != nil {
+		*l.closed = true
+	}
+	return l.err
 }
 
 func runOnStagedTestPlan() runonstaged.Plan {
